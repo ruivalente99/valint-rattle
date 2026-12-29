@@ -1,0 +1,862 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! `.valintconfig` schema, zero-dependency TOML parsing, validation, and starter generation.
+
+#![dialect(Rust)]
+
+use crate::diagnostic::{is_known_rule, rule_default_severity, Category, Severity};
+use crate::toml::{parse_toml, TomlValue};
+use std::collections::BTreeMap;
+
+pub const CONFIG_FILE_NAME: &str = ".valintconfig";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorIssue {
+    pub level: Severity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    pub project: ProjectConfig,
+    pub rules: BTreeMap<String, Severity>,
+    pub design: DesignConfig,
+    pub i18n: I18nConfig,
+    pub strings: StringsConfig,
+    pub logs: LogsConfig,
+    pub swift: SwiftConfig,
+    pub numbers: NumbersConfig,
+    pub tests: TestsConfig,
+    pub a11y: A11yConfig,
+    pub spec: SpecConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectConfig {
+    pub sources: Vec<String>,
+    pub tests: Vec<String>,
+    pub exclude: Vec<String>,
+    pub ignore_aliases: Vec<String>,
+    pub forbidden_ignores: Vec<String>,
+    pub strict: bool,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            sources: vec![".".to_string()],
+            tests: Vec::new(),
+            exclude: vec![
+                "**/.build/**".to_string(),
+                "**/.git/**".to_string(),
+                "**/DerivedData/**".to_string(),
+                "**/Pods/**".to_string(),
+                "**/Carthage/**".to_string(),
+                "**/SourcePackages/**".to_string(),
+                "**/target/**".to_string(),
+                "**/node_modules/**".to_string(),
+            ],
+            ignore_aliases: Vec::new(),
+            forbidden_ignores: Vec::new(),
+            strict: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub token_paths: Vec<String>,
+    pub tint_only_paths: Vec<String>,
+    pub allowed_spacing: Vec<String>,
+    pub allowed_padding: Vec<String>,
+    pub allowed_radius: Vec<String>,
+    pub tint_band: Option<[f64; 2]>,
+    pub tint_token_hint: String,
+    pub spacing_token_hint: String,
+    pub radius_token_hint: String,
+    pub system_colors_paths: Vec<String>,
+    pub system_color_hint: String,
+    pub prominent_requires_tint: bool,
+    pub prominent_tint_hint: String,
+    pub prominent_window: usize,
+    pub forbid_raw_hex_colors: bool,
+}
+
+impl Default for DesignConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            token_paths: Vec::new(),
+            tint_only_paths: Vec::new(),
+            allowed_spacing: vec!["0".to_string()],
+            allowed_padding: vec!["0".to_string()],
+            allowed_radius: Vec::new(),
+            tint_band: None,
+            tint_token_hint: "a tint token".to_string(),
+            spacing_token_hint: "a Spacing token".to_string(),
+            radius_token_hint: "a Radius token".to_string(),
+            system_colors_paths: Vec::new(),
+            system_color_hint: "a brand ink token".to_string(),
+            prominent_requires_tint: false,
+            prominent_tint_hint: "a brand accent token".to_string(),
+            prominent_window: 3,
+            forbid_raw_hex_colors: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogConfig {
+    pub path: String,
+    pub check_stale: bool,
+    pub check_orphans: bool,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            check_stale: true,
+            check_orphans: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct I18nConfig {
+    pub enabled: bool,
+    pub catalogs: Vec<CatalogConfig>,
+    pub languages: Vec<String>,
+    pub forbid_accents_in: Vec<String>,
+    pub allowlist: Vec<String>,
+    pub check_placeholder_parity: bool,
+}
+
+impl Default for I18nConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            catalogs: Vec::new(),
+            languages: vec!["en".to_string()],
+            forbid_accents_in: vec!["en".to_string()],
+            allowlist: Vec::new(),
+            check_placeholder_parity: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StringsConfig {
+    pub enabled: bool,
+    pub ui_paths: Vec<String>,
+    pub comment_paths: Vec<String>,
+    pub skip_ui_files: Vec<String>,
+    pub extra_ui_calls: Vec<String>,
+    pub non_ui_line_patterns: Vec<String>,
+    pub comment_language: Option<String>,
+    pub max_comment_lines: Option<usize>,
+}
+
+impl Default for StringsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ui_paths: Vec::new(),
+            comment_paths: Vec::new(),
+            skip_ui_files: Vec::new(),
+            extra_ui_calls: Vec::new(),
+            non_ui_line_patterns: Vec::new(),
+            comment_language: None,
+            max_comment_lines: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LogsConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub forbid_raw_print: bool,
+    pub logger_patterns: Vec<String>,
+    pub log_language: Option<String>,
+    pub require_privacy_for_sensitive: bool,
+    pub sensitive_identifiers: Vec<String>,
+    pub forbid_empty_log: bool,
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            forbid_raw_print: true,
+            logger_patterns: vec![
+                "Logger(".to_string(),
+                "os_log".to_string(),
+                "print(".to_string(),
+                "debugPrint(".to_string(),
+                "NSLog(".to_string(),
+                "assert(".to_string(),
+                "assertionFailure(".to_string(),
+                "precondition(".to_string(),
+                "fatalError(".to_string(),
+            ],
+            log_language: None,
+            require_privacy_for_sensitive: true,
+            sensitive_identifiers: vec![
+                "password".to_string(),
+                "passphrase".to_string(),
+                "secret".to_string(),
+                "token".to_string(),
+                "apikey".to_string(),
+                "api_key".to_string(),
+                "privatekey".to_string(),
+                "private_key".to_string(),
+                "iban".to_string(),
+                "pin".to_string(),
+                "cardnumber".to_string(),
+                "card_number".to_string(),
+                "cvv".to_string(),
+            ],
+            forbid_empty_log: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SwiftConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub max_file_lines: usize,
+    pub max_function_lines: usize,
+    pub max_type_lines: usize,
+    pub max_params: usize,
+}
+
+impl Default for SwiftConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            max_file_lines: 400,
+            max_function_lines: 50,
+            max_type_lines: 250,
+            max_params: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NumbersConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    pub allowed: Vec<String>,
+    pub ignore_constants: bool,
+    pub ignore_enum_cases: bool,
+    pub ignore_array_subscripts: bool,
+    pub ignore_design_calls: bool,
+}
+
+impl Default for NumbersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            allowed: vec![
+                "0".to_string(),
+                "1".to_string(),
+                "-1".to_string(),
+                "2".to_string(),
+                "0.0".to_string(),
+                "0.5".to_string(),
+                "1.0".to_string(),
+                "100".to_string(),
+                "1000".to_string(),
+            ],
+            ignore_constants: true,
+            ignore_enum_cases: true,
+            ignore_array_subscripts: true,
+            ignore_design_calls: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TestsConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub assertion_patterns: Vec<String>,
+}
+
+impl Default for TestsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            assertion_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SensitiveFormatterRule {
+    pub pattern: String,
+    pub guards: Vec<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ViewDependencyRule {
+    pub paths: Vec<String>,
+    pub trigger: String,
+    pub required: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct A11yConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub kit_paths: Vec<String>,
+    pub chart_marks: Vec<String>,
+    pub sensitive_formatters: Vec<SensitiveFormatterRule>,
+    pub view_dependencies: Vec<ViewDependencyRule>,
+}
+
+impl Default for A11yConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            kit_paths: Vec::new(),
+            chart_marks: vec![
+                "SectorMark(".to_string(),
+                "BarMark(".to_string(),
+                "LineMark(".to_string(),
+                "AreaMark(".to_string(),
+                "PointMark(".to_string(),
+            ],
+            sensitive_formatters: Vec::new(),
+            view_dependencies: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequiredResource {
+    pub target: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpecConfig {
+    pub enabled: bool,
+    pub spec_file: Option<String>,
+    pub pbxproj_file: Option<String>,
+    pub parse_consumed_keys: Vec<String>,
+    pub required_target_resources: Vec<RequiredResource>,
+    pub allowed_resource_suffixes: Vec<String>,
+}
+
+impl Default for SpecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            spec_file: None,
+            pbxproj_file: None,
+            parse_consumed_keys: vec![
+                "productName".to_string(),
+                "templates".to_string(),
+                "templateAttributes".to_string(),
+            ],
+            required_target_resources: Vec::new(),
+            allowed_resource_suffixes: vec![
+                ".xcassets".to_string(),
+                ".xcstrings".to_string(),
+                ".strings".to_string(),
+                ".stringsdict".to_string(),
+                ".png".to_string(),
+                ".pdf".to_string(),
+                ".ttf".to_string(),
+                ".otf".to_string(),
+            ],
+        }
+    }
+}
+
+fn get_string_vec(table: &TomlValue, key: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let Some(val) = table.get(key) else {
+        return Ok(());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("expected array of strings for `{}`", key))?;
+    let mut parsed = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("expected string element inside `{}`", key))?;
+        parsed.push(s.to_string());
+    }
+    *out = parsed;
+    Ok(())
+}
+
+fn get_bool(table: &TomlValue, key: &str, out: &mut bool) -> Result<(), String> {
+    if let Some(val) = table.get(key) {
+        *out = val
+            .as_bool()
+            .ok_or_else(|| format!("expected boolean for `{}`", key))?;
+    }
+    Ok(())
+}
+
+fn get_usize(table: &TomlValue, key: &str, out: &mut usize) -> Result<(), String> {
+    if let Some(val) = table.get(key) {
+        let i = val
+            .as_int()
+            .ok_or_else(|| format!("expected non-negative integer for `{}`", key))?;
+        if i < 0 {
+            return Err(format!("expected non-negative integer for `{}`", key));
+        }
+        *out = i as usize;
+    }
+    Ok(())
+}
+
+fn get_opt_usize(table: &TomlValue, key: &str, out: &mut Option<usize>) -> Result<(), String> {
+    if let Some(val) = table.get(key) {
+        let i = val
+            .as_int()
+            .ok_or_else(|| format!("expected non-negative integer for `{}`", key))?;
+        if i < 0 {
+            return Err(format!("expected non-negative integer for `{}`", key));
+        }
+        *out = Some(i as usize);
+    }
+    Ok(())
+}
+
+fn get_string(table: &TomlValue, key: &str, out: &mut String) -> Result<(), String> {
+    if let Some(val) = table.get(key) {
+        *out = val
+            .as_str()
+            .ok_or_else(|| format!("expected string for `{}`", key))?
+            .to_string();
+    }
+    Ok(())
+}
+
+fn get_opt_string(table: &TomlValue, key: &str, out: &mut Option<String>) -> Result<(), String> {
+    if let Some(val) = table.get(key) {
+        *out = Some(
+            val.as_str()
+                .ok_or_else(|| format!("expected string for `{}`", key))?
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Parses a `.valintconfig` TOML document into a `Config`.
+pub fn parse_config(src: &str) -> Result<Config, String> {
+    let root = parse_toml(src)?;
+    let mut cfg = Config::default();
+
+    if let Some(t) = root.get("project") {
+        get_string_vec(t, "sources", &mut cfg.project.sources)?;
+        get_string_vec(t, "tests", &mut cfg.project.tests)?;
+        get_string_vec(t, "exclude", &mut cfg.project.exclude)?;
+        get_string_vec(t, "ignore_aliases", &mut cfg.project.ignore_aliases)?;
+        get_string_vec(t, "forbidden_ignores", &mut cfg.project.forbidden_ignores)?;
+        get_bool(t, "strict", &mut cfg.project.strict)?;
+    }
+
+    if let Some(TomlValue::Table(entries)) = root.get("rules") {
+        for (k, v) in entries {
+            let sev_str = v
+                .as_str()
+                .ok_or_else(|| format!("expected string severity for rule `{}`", k))?;
+            let sev = Severity::parse(sev_str)
+                .ok_or_else(|| format!("invalid severity `{}` for rule `{}`", sev_str, k))?;
+            cfg.rules.insert(k.clone(), sev);
+        }
+    }
+
+    if let Some(t) = root.get("design") {
+        get_bool(t, "enabled", &mut cfg.design.enabled)?;
+        get_string_vec(t, "paths", &mut cfg.design.paths)?;
+        get_string_vec(t, "token_paths", &mut cfg.design.token_paths)?;
+        get_string_vec(t, "tint_only_paths", &mut cfg.design.tint_only_paths)?;
+        get_string_vec(t, "allowed_spacing", &mut cfg.design.allowed_spacing)?;
+        get_string_vec(t, "allowed_padding", &mut cfg.design.allowed_padding)?;
+        get_string_vec(t, "allowed_radius", &mut cfg.design.allowed_radius)?;
+        if let Some(band_val) = t.get("tint_band") {
+            let arr = band_val
+                .as_array()
+                .ok_or("expected [min, max] array for `design.tint_band`")?;
+            if arr.len() != 2 {
+                return Err("`design.tint_band` must contain exactly 2 numbers".to_string());
+            }
+            let min = arr[0].as_float().ok_or("expected number in `design.tint_band`")?;
+            let max = arr[1].as_float().ok_or("expected number in `design.tint_band`")?;
+            cfg.design.tint_band = Some([min, max]);
+        }
+        get_string(t, "tint_token_hint", &mut cfg.design.tint_token_hint)?;
+        get_string(t, "spacing_token_hint", &mut cfg.design.spacing_token_hint)?;
+        get_string(t, "radius_token_hint", &mut cfg.design.radius_token_hint)?;
+        get_string_vec(t, "system_colors_paths", &mut cfg.design.system_colors_paths)?;
+        get_string(t, "system_color_hint", &mut cfg.design.system_color_hint)?;
+        get_bool(t, "prominent_requires_tint", &mut cfg.design.prominent_requires_tint)?;
+        get_string(t, "prominent_tint_hint", &mut cfg.design.prominent_tint_hint)?;
+        get_usize(t, "prominent_window", &mut cfg.design.prominent_window)?;
+        get_bool(t, "forbid_raw_hex_colors", &mut cfg.design.forbid_raw_hex_colors)?;
+    }
+
+    if let Some(t) = root.get("i18n") {
+        get_bool(t, "enabled", &mut cfg.i18n.enabled)?;
+        get_string_vec(t, "languages", &mut cfg.i18n.languages)?;
+        get_string_vec(t, "forbid_accents_in", &mut cfg.i18n.forbid_accents_in)?;
+        get_string_vec(t, "allowlist", &mut cfg.i18n.allowlist)?;
+        get_bool(t, "check_placeholder_parity", &mut cfg.i18n.check_placeholder_parity)?;
+        if let Some(arr_val) = t.get("catalogs") {
+            let arr = arr_val
+                .as_array()
+                .ok_or("expected array of tables for `i18n.catalogs`")?;
+            let mut catalogs = Vec::with_capacity(arr.len());
+            for item in arr {
+                let mut c = CatalogConfig::default();
+                get_string(item, "path", &mut c.path)?;
+                get_bool(item, "check_stale", &mut c.check_stale)?;
+                get_bool(item, "check_orphans", &mut c.check_orphans)?;
+                catalogs.push(c);
+            }
+            cfg.i18n.catalogs = catalogs;
+        }
+    }
+
+    if let Some(t) = root.get("strings") {
+        get_bool(t, "enabled", &mut cfg.strings.enabled)?;
+        get_string_vec(t, "ui_paths", &mut cfg.strings.ui_paths)?;
+        get_string_vec(t, "comment_paths", &mut cfg.strings.comment_paths)?;
+        get_string_vec(t, "skip_ui_files", &mut cfg.strings.skip_ui_files)?;
+        get_string_vec(t, "extra_ui_calls", &mut cfg.strings.extra_ui_calls)?;
+        get_string_vec(t, "non_ui_line_patterns", &mut cfg.strings.non_ui_line_patterns)?;
+        get_opt_string(t, "comment_language", &mut cfg.strings.comment_language)?;
+        get_opt_usize(t, "max_comment_lines", &mut cfg.strings.max_comment_lines)?;
+    }
+
+    if let Some(t) = root.get("logs") {
+        get_bool(t, "enabled", &mut cfg.logs.enabled)?;
+        get_string_vec(t, "paths", &mut cfg.logs.paths)?;
+        get_bool(t, "forbid_raw_print", &mut cfg.logs.forbid_raw_print)?;
+        get_string_vec(t, "logger_patterns", &mut cfg.logs.logger_patterns)?;
+        get_opt_string(t, "log_language", &mut cfg.logs.log_language)?;
+        get_bool(t, "require_privacy_for_sensitive", &mut cfg.logs.require_privacy_for_sensitive)?;
+        get_string_vec(t, "sensitive_identifiers", &mut cfg.logs.sensitive_identifiers)?;
+        get_bool(t, "forbid_empty_log", &mut cfg.logs.forbid_empty_log)?;
+    }
+
+    if let Some(t) = root.get("swift") {
+        get_bool(t, "enabled", &mut cfg.swift.enabled)?;
+        get_string_vec(t, "paths", &mut cfg.swift.paths)?;
+        get_usize(t, "max_file_lines", &mut cfg.swift.max_file_lines)?;
+        get_usize(t, "max_function_lines", &mut cfg.swift.max_function_lines)?;
+        get_usize(t, "max_type_lines", &mut cfg.swift.max_type_lines)?;
+        get_usize(t, "max_params", &mut cfg.swift.max_params)?;
+    }
+
+    if let Some(t) = root.get("numbers") {
+        get_bool(t, "enabled", &mut cfg.numbers.enabled)?;
+        get_string_vec(t, "paths", &mut cfg.numbers.paths)?;
+        get_string_vec(t, "exclude_paths", &mut cfg.numbers.exclude_paths)?;
+        get_string_vec(t, "allowed", &mut cfg.numbers.allowed)?;
+        get_bool(t, "ignore_constants", &mut cfg.numbers.ignore_constants)?;
+        get_bool(t, "ignore_enum_cases", &mut cfg.numbers.ignore_enum_cases)?;
+        get_bool(t, "ignore_array_subscripts", &mut cfg.numbers.ignore_array_subscripts)?;
+        get_bool(t, "ignore_design_calls", &mut cfg.numbers.ignore_design_calls)?;
+    }
+
+    if let Some(t) = root.get("tests") {
+        get_bool(t, "enabled", &mut cfg.tests.enabled)?;
+        get_string_vec(t, "paths", &mut cfg.tests.paths)?;
+        get_string_vec(t, "assertion_patterns", &mut cfg.tests.assertion_patterns)?;
+    }
+
+    if let Some(t) = root.get("a11y") {
+        get_bool(t, "enabled", &mut cfg.a11y.enabled)?;
+        get_string_vec(t, "paths", &mut cfg.a11y.paths)?;
+        get_string_vec(t, "kit_paths", &mut cfg.a11y.kit_paths)?;
+        get_string_vec(t, "chart_marks", &mut cfg.a11y.chart_marks)?;
+        if let Some(arr_val) = t.get("sensitive_formatters") {
+            let arr = arr_val
+                .as_array()
+                .ok_or("expected array of tables for `a11y.sensitive_formatters`")?;
+            let mut rules = Vec::with_capacity(arr.len());
+            for item in arr {
+                let mut r = SensitiveFormatterRule::default();
+                get_string(item, "pattern", &mut r.pattern)?;
+                get_string_vec(item, "guards", &mut r.guards)?;
+                get_opt_string(item, "message", &mut r.message)?;
+                rules.push(r);
+            }
+            cfg.a11y.sensitive_formatters = rules;
+        }
+        if let Some(arr_val) = t.get("view_dependencies") {
+            let arr = arr_val
+                .as_array()
+                .ok_or("expected array of tables for `a11y.view_dependencies`")?;
+            let mut rules = Vec::with_capacity(arr.len());
+            for item in arr {
+                let mut r = ViewDependencyRule::default();
+                get_string_vec(item, "paths", &mut r.paths)?;
+                get_string(item, "trigger", &mut r.trigger)?;
+                get_string(item, "required", &mut r.required)?;
+                get_string(item, "message", &mut r.message)?;
+                rules.push(r);
+            }
+            cfg.a11y.view_dependencies = rules;
+        }
+    }
+
+    if let Some(t) = root.get("spec") {
+        get_bool(t, "enabled", &mut cfg.spec.enabled)?;
+        get_opt_string(t, "spec_file", &mut cfg.spec.spec_file)?;
+        get_opt_string(t, "pbxproj_file", &mut cfg.spec.pbxproj_file)?;
+        get_string_vec(t, "parse_consumed_keys", &mut cfg.spec.parse_consumed_keys)?;
+        get_string_vec(t, "allowed_resource_suffixes", &mut cfg.spec.allowed_resource_suffixes)?;
+        if let Some(arr_val) = t.get("required_target_resources") {
+            let arr = arr_val
+                .as_array()
+                .ok_or("expected array of tables for `spec.required_target_resources`")?;
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                let mut r = RequiredResource::default();
+                get_string(item, "target", &mut r.target)?;
+                get_string(item, "path", &mut r.path)?;
+                list.push(r);
+            }
+            cfg.spec.required_target_resources = list;
+        }
+    }
+
+    Ok(cfg)
+}
+
+impl Config {
+    pub fn severity_for(&self, rule_id: &str, category: Category) -> Severity {
+        if let Some(&sev) = self.rules.get(rule_id) {
+            return sev;
+        }
+        if let Some(&sev) = self.rules.get(category.as_str()) {
+            return sev;
+        }
+        rule_default_severity(rule_id)
+    }
+
+    pub fn is_category_enabled(&self, category: Category) -> bool {
+        if matches!(self.rules.get(category.as_str()), Some(Severity::Off)) {
+            return false;
+        }
+        match category {
+            Category::Design => self.design.enabled,
+            Category::I18n => self.i18n.enabled,
+            Category::Strings => self.strings.enabled,
+            Category::Logs => self.logs.enabled,
+            Category::Swift => self.swift.enabled,
+            Category::Numbers => self.numbers.enabled,
+            Category::Tests => self.tests.enabled,
+            Category::A11y => self.a11y.enabled,
+            Category::Spec => self.spec.enabled,
+        }
+    }
+
+    pub fn effective_design_paths(&self) -> &[String] {
+        if self.design.paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.design.paths
+        }
+    }
+
+    pub fn effective_ui_paths(&self) -> &[String] {
+        if self.strings.ui_paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.strings.ui_paths
+        }
+    }
+
+    pub fn effective_comment_paths(&self) -> &[String] {
+        if self.strings.comment_paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.strings.comment_paths
+        }
+    }
+
+    pub fn effective_logs_paths(&self) -> &[String] {
+        if self.logs.paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.logs.paths
+        }
+    }
+
+    pub fn effective_swift_paths(&self) -> &[String] {
+        if self.swift.paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.swift.paths
+        }
+    }
+
+    pub fn effective_numbers_paths(&self) -> &[String] {
+        if self.numbers.paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.numbers.paths
+        }
+    }
+
+    pub fn effective_tests_paths(&self) -> &[String] {
+        if self.tests.paths.is_empty() {
+            &self.project.tests
+        } else {
+            &self.tests.paths
+        }
+    }
+
+    pub fn effective_a11y_paths(&self) -> &[String] {
+        if self.a11y.paths.is_empty() {
+            &self.project.sources
+        } else {
+            &self.a11y.paths
+        }
+    }
+}
+
+/// Validates a parsed `Config` without filesystem access (rule IDs, bounds, catalog entries).
+pub fn validate_config(cfg: &Config) -> Vec<DoctorIssue> {
+    let mut issues = Vec::new();
+
+    for rule_key in cfg.rules.keys() {
+        let is_cat = Category::parse(rule_key).is_some()
+            && Category::ALL.iter().any(|c| c.as_str() == rule_key.as_str());
+        if !is_cat && !is_known_rule(rule_key) {
+            issues.push(DoctorIssue {
+                level: Severity::Warning,
+                message: format!("unknown rule or category override `{}` in [rules]", rule_key),
+            });
+        }
+    }
+
+    if let Some([min, max]) = cfg.design.tint_band {
+        if min < 0.0 || max > 1.0 || min > max {
+            issues.push(DoctorIssue {
+                level: Severity::Error,
+                message: format!(
+                    "invalid design.tint_band [{}, {}]: expected 0.0 <= min <= max <= 1.0",
+                    min, max
+                ),
+            });
+        }
+    }
+
+    for (i, cat) in cfg.i18n.catalogs.iter().enumerate() {
+        if cat.path.trim().is_empty() {
+            issues.push(DoctorIssue {
+                level: Severity::Error,
+                message: format!("i18n.catalogs[{}].path must not be empty", i),
+            });
+        }
+    }
+
+    if cfg.project.sources.is_empty() {
+        issues.push(DoctorIssue {
+            level: Severity::Warning,
+            message: "project.sources is empty; no Swift files will be scanned".to_string(),
+        });
+    }
+
+    issues
+}
+
+/// Generates a clean starter `.valintconfig` file for `valint init`.
+pub fn generate_starter_config(sources: &[String], tests: &[String], catalogs: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("# valint-rattle configuration\n\n");
+    out.push_str("[project]\n");
+    out.push_str("sources = [");
+    for (i, s) in sources.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    }
+    out.push_str("]\n");
+    out.push_str("tests = [");
+    for (i, t) in tests.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(t);
+        out.push('"');
+    }
+    out.push_str("]\n");
+    out.push_str("strict = false\n\n");
+
+    out.push_str("[swift]\n");
+    out.push_str("enabled = true\n");
+    out.push_str("max_file_lines = 400\n");
+    out.push_str("max_function_lines = 50\n");
+    out.push_str("max_type_lines = 250\n\n");
+
+    out.push_str("[design]\n");
+    out.push_str("enabled = true\n");
+    out.push_str("allowed_spacing = [\"0\"]\n");
+    out.push_str("allowed_padding = [\"0\"]\n\n");
+
+    out.push_str("[i18n]\n");
+    out.push_str("enabled = true\n");
+    out.push_str("languages = [\"en\"]\n");
+    out.push_str("forbid_accents_in = [\"en\"]\n\n");
+    for c in catalogs {
+        out.push_str("[[i18n.catalogs]]\n");
+        out.push_str("path = \"");
+        out.push_str(c);
+        out.push_str("\"\n");
+        out.push_str("check_stale = true\n");
+        out.push_str("check_orphans = false\n\n");
+    }
+
+    out.push_str("[strings]\n");
+    out.push_str("enabled = true\n\n");
+
+    out.push_str("[logs]\n");
+    out.push_str("enabled = true\n");
+    out.push_str("forbid_raw_print = true\n\n");
+
+    out.push_str("[numbers]\n");
+    out.push_str("enabled = true\n\n");
+
+    out.push_str("[tests]\n");
+    out.push_str("enabled = true\n\n");
+
+    out.push_str("[a11y]\n");
+    out.push_str("enabled = true\n\n");
+
+    out.push_str("[spec]\n");
+    out.push_str("# Disabled by default in valint-rattle (requires subprocess execution of xcodegen)\n");
+    out.push_str("enabled = false\n");
+    out
+}

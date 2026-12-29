@@ -1,0 +1,212 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Language and accent detection heuristics.
+//!
+//! The ASCII fast-path is pure Rattle with AnTT contracts backed by `core/specs/Lang.antt`.
+
+/// Returns `true` when `b` is an ASCII byte (`b < 128`).
+#[total]
+pub fn is_ascii_byte(b: u8) -> bool
+    ensures { result ≡ specs.Lang.is_ascii_byte b }
+{
+    b < 128
+}
+
+/// Returns `true` when every byte in `bytes` is ASCII (`b < 128`).
+#[total]
+pub fn all_ascii_bytes(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.Lang.all_ascii bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_ascii_byte(bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Returns `true` when `text` contains Portuguese diacritics.
+pub fn has_portuguese_accents(text: &str) -> bool
+    ensures { specs.Lang.all_ascii text.as_bytes_now → result ≡ false }
+{
+    if all_ascii_bytes(text.as_bytes()) {
+        return false;
+    }
+    heuristics::contains_portuguese_accent(text)
+}
+
+pub mod heuristics {
+    #![dialect(Rust)]
+
+    pub fn contains_portuguese_accent(text: &str) -> bool {
+        text.chars().any(|c| {
+            matches!(
+                c,
+                'ã' | 'õ'
+                    | 'ç'
+                    | 'á'
+                    | 'é'
+                    | 'í'
+                    | 'ó'
+                    | 'ú'
+                    | 'à'
+                    | 'â'
+                    | 'ê'
+                    | 'ô'
+                    | 'Ã'
+                    | 'Õ'
+                    | 'Ç'
+                    | 'Á'
+                    | 'É'
+                    | 'Í'
+                    | 'Ó'
+                    | 'Ú'
+                    | 'À'
+                    | 'Â'
+                    | 'Ê'
+                    | 'Ô'
+            )
+        })
+    }
+
+    #[inline]
+    fn is_word_char(c: char) -> bool {
+        c.is_alphabetic() || c == '_' || matches!(c, '\u{00C0}'..='\u{00FF}')
+    }
+
+    fn slice_contains_word(words: &[&str], target: &str) -> bool {
+        for &w in words {
+            if w == target {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn contains_word(text: &str, words: &[&str], check_hyphenated: bool) -> bool {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+
+        while i < len {
+            let b = bytes[i];
+            if b < 0x80 {
+                if !(b.is_ascii_alphabetic() || b == b'_') {
+                    i += 1;
+                    continue;
+                }
+            } else {
+                let Some(ch) = text[i..].chars().next() else {
+                    break;
+                };
+                if !is_word_char(ch) {
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+
+            let start = i;
+            let mut is_all_ascii = true;
+            while i < len {
+                let b = bytes[i];
+                if b < 0x80 {
+                    if b.is_ascii_alphabetic() || b == b'_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let Some(ch) = text[i..].chars().next() else {
+                        break;
+                    };
+                    if is_word_char(ch) {
+                        is_all_ascii = false;
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let raw = &text[start..i];
+            let matched = if is_all_ascii {
+                if raw.len() >= 2 && raw.len() <= 64 {
+                    let lower = raw.to_ascii_lowercase();
+                    if slice_contains_word(words, &lower) {
+                        true
+                    } else if check_hyphenated && lower == "palavra" && bytes.get(i) == Some(&b'-') {
+                        let rest = &text[i + 1..];
+                        rest.len() >= 5
+                            && rest.as_bytes()[..5].eq_ignore_ascii_case(b"passe")
+                            && rest[5..].chars().next().is_none_or(|c| !is_word_char(c))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                let lower = raw.to_lowercase();
+                slice_contains_word(words, &lower)
+            };
+
+            if matched {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    const PT_WORDS: &[&str] = &[
+        "não", "nao", "são", "sao", "está", "esta", "estão", "estao", "também", "tambem", "já",
+        "ja", "só", "so", "você", "voce", "porque", "quando", "onde", "entre", "sobre", "depois",
+        "antes", "sempre", "nunca", "todos", "todas", "todo", "toda", "outro", "outra", "outros",
+        "outras", "algum", "alguma", "nenhum", "nenhuma", "este", "estes", "estas", "isto", "isso",
+        "aquele", "aquela", "aqui", "ali", "agora", "ainda", "mesmo", "para", "pela", "pelo",
+        "pelas", "pelos", "com", "sem", "numa", "num", "uma", "umas", "uns", "mas", "mais",
+        "menos", "muito", "muita", "pouco", "pouca", "erro", "falha", "aviso", "atencao",
+        "atenção", "carregar", "guardar", "apagar", "eliminar", "fechar", "abrir", "movimento",
+        "movimentos", "despesa", "despesas", "receita", "receitas", "rendimento", "rendimentos",
+        "emprestimo", "empréstimo", "prestacao", "prestação", "prestacoes", "prestações", "conta",
+        "saldo", "dados", "ficheiro", "extrato", "categoria", "membro", "meses", "ano", "dia",
+        "definicoes", "definições", "utilizador", "palavra-passe", "copia", "cópia", "seguranca",
+        "segurança", "tentativa", "tentativas", "incorreto", "obrigatório", "obrigatorio",
+        "opcional",
+    ];
+
+    const COMMENT_PT_WORDS: &[&str] = &[
+        "não", "nao", "são", "sao", "está", "estão", "também", "tambem", "já", "só", "você",
+        "porque", "quando", "onde", "entre", "depois", "antes", "sempre", "nunca", "todos",
+        "todas", "outro", "outra", "nenhum", "nenhuma", "este", "estes", "estas", "isto", "isso",
+        "para", "pela", "pelo", "sem", "uma", "umas", "muito", "muita", "pouco", "pouca", "erro",
+        "falha", "aviso", "carregar", "guardar", "apagar", "eliminar", "fechar", "abrir",
+        "despesa", "despesas", "empréstimo", "emprestimo", "ficheiro", "utilizador", "definições",
+        "definicoes", "inglês", "ingles", "traduzir", "tradução", "traducao", "comentário",
+        "comentario",
+    ];
+
+    pub fn looks_portuguese(text: &str, for_comment: bool) -> bool {
+        if super::has_portuguese_accents(text) {
+            return true;
+        }
+        if for_comment {
+            contains_word(text, COMMENT_PT_WORDS, false)
+        } else {
+            contains_word(text, PT_WORDS, true)
+        }
+    }
+
+    pub fn matches_expected_language(text: &str, expected: &str, for_comment: bool) -> bool {
+        let lower = expected.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "en" | "english" => !looks_portuguese(text, for_comment),
+            _ => true,
+        }
+    }
+}
+
+pub use heuristics::{looks_portuguese, matches_expected_language};

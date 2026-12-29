@@ -1,0 +1,7 @@
+-- Copyright 2026 Rui Valente
+-- SPDX-License-Identifier: MIT
+
+-- Specifications for `valint_core` contracts.
+pub mod Diagnostic
+pub mod Lang
+pub mod Lexer

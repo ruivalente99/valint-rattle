@@ -1,0 +1,42 @@
+name: Rattle Build & Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    name: Build & Verify (x86-64 Linux)
+    runs-on: ubuntu-latest
+    # Note: bootstrapping anthropics/rattle from source requires AVX2,
+    # 32 GiB RAM, and ~4–6 hours unless a cached build/rattle is provided.
+    steps:
+      - name: Checkout valint-rattle
+        uses: actions/checkout@v4
+        with:
+          path: valint-rattle
+
+      - name: Checkout anthropics/rattle
+        uses: actions/checkout@v4
+        with:
+          repository: anthropics/rattle
+          path: rattle
+
+      - name: Bootstrap Rattle toolchain
+        working-directory: rattle/rattle
+        run: |
+          (cd ../antt && rustup target add x86_64-unknown-linux-musl)
+          ./bootstrap.sh
+
+      - name: Install Bazelisk as bazel
+        run: |
+          curl -fsSL https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64 -o /usr/local/bin/bazel
+          chmod +x /usr/local/bin/bazel
+
+      - name: Check core contracts & build binary
+        working-directory: valint-rattle
+        run: |
+          bazel build //core:valint_core //cli:valint
+          bazel run //cli:valint -- rules --format json > /dev/null
+          bazel run //cli:valint -- --version

@@ -1,0 +1,15 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Category lint checkers (zero external dependencies).
+
+#![dialect(Rust)]
+
+pub mod a11y;
+pub mod design;
+pub mod i18n;
+pub mod logs;
+pub mod numbers;
+pub mod strings;
+pub mod swift;
+pub mod tests;

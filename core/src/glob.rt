@@ -1,0 +1,273 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Zero-dependency glob matcher supporting `*`, `**`, `?`, `[...]`, and `{a,b}`.
+
+#![dialect(Rust)]
+
+/// Returns `true` when `text` matches glob `pattern`.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let expanded = expand_braces(pattern);
+    for pat in &expanded {
+        let p: Vec<char> = pat.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        if match_chars(&p, 0, &t, 0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    let bytes = pattern.as_bytes();
+    let mut i = open;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let Some(close_idx) = close else {
+        return vec![pattern.to_string()];
+    };
+
+    let prefix = &pattern[..open];
+    let inner = &pattern[open + 1..close_idx];
+    let suffix = &pattern[close_idx + 1..];
+
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut inner_depth = 0usize;
+    let inner_bytes = inner.as_bytes();
+    let mut k = 0;
+    while k < inner_bytes.len() {
+        match inner_bytes[k] {
+            b'{' => inner_depth += 1,
+            b'}' => inner_depth = inner_depth.saturating_sub(1),
+            b',' if inner_depth == 0 => {
+                parts.push(&inner[start..k]);
+                start = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    parts.push(&inner[start..]);
+
+    let mut out = Vec::new();
+    for part in parts {
+        let candidate = format!("{}{}{}", prefix, part, suffix);
+        for sub in expand_braces(&candidate) {
+            out.push(sub);
+        }
+    }
+    out
+}
+
+fn match_char_class(pat: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start;
+    if i >= pat.len() {
+        return None;
+    }
+    let negated = pat[i] == '!' || pat[i] == '^';
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        if pat[i] == ']' && !first {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        let c = pat[i];
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            let end = pat[i + 2];
+            if ch >= c && ch <= end {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == c {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn match_chars(pat: &[char], mut pi: usize, text: &[char], mut ti: usize) -> bool {
+    let plen = pat.len();
+    let tlen = text.len();
+
+    while pi < plen {
+        match pat[pi] {
+            '*' => {
+                if pi + 1 < plen && pat[pi + 1] == '*' {
+                    // Collapse consecutive `*`
+                    while pi < plen && pat[pi] == '*' {
+                        pi += 1;
+                    }
+                    // Handle `/**/` matching zero or more directories
+                    if pi < plen && pat[pi] == '/' {
+                        let next_pi = pi + 1;
+                        let mut k = ti;
+                        while k <= tlen {
+                            if match_chars(pat, next_pi, text, k) {
+                                return true;
+                            }
+                            if k < tlen && text[k] == '/' {
+                                k += 1;
+                            } else {
+                                while k < tlen && text[k] != '/' {
+                                    k += 1;
+                                }
+                                if k < tlen {
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        return match_chars(pat, next_pi, text, tlen);
+                    }
+                    let mut k = ti;
+                    while k <= tlen {
+                        if match_chars(pat, pi, text, k) {
+                            return true;
+                        }
+                        k += 1;
+                    }
+                    return false;
+                } else {
+                    pi += 1;
+                    let mut k = ti;
+                    while k <= tlen {
+                        if match_chars(pat, pi, text, k) {
+                            return true;
+                        }
+                        if k == tlen || text[k] == '/' {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    return false;
+                }
+            }
+            '?' => {
+                if ti >= tlen || text[ti] == '/' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            '[' => {
+                if ti >= tlen || text[ti] == '/' {
+                    return false;
+                }
+                if let Some((ok, next_pi)) = match_char_class(pat, pi + 1, text[ti]) {
+                    if !ok {
+                        return false;
+                    }
+                    pi = next_pi;
+                    ti += 1;
+                } else {
+                    if pat[pi] != text[ti] {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+            }
+            c => {
+                if ti >= tlen || text[ti] != c {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+    }
+
+    ti == tlen
+}
+
+/// Returns `true` if `path` contains glob metacharacters.
+pub fn is_glob_pattern(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?') || pattern.contains('[') || pattern.contains('{')
+}
+
+/// Returns `true` if `rel_path` matches any glob pattern in `patterns`.
+pub fn matches_any_glob(rel_path: &str, patterns: &[String]) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    for pat in patterns {
+        let p = pat.trim().replace('\\', "/");
+        if p.is_empty() {
+            continue;
+        }
+        if glob_match(&p, &norm) {
+            return true;
+        }
+        // Handle leading `**/` matching paths at repo root without a slash
+        if let Some(rest) = p.strip_prefix("**/") {
+            if glob_match(rest, &norm) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Normalizes a relative directory entry by stripping leading `./` and trailing `/`.
+fn normalize_dir(entry: &str) -> String {
+    let mut s = entry.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// Returns `true` if `rel_path` matches any directory prefix or glob in `entries`.
+pub fn file_matches_dir_or_glob(rel_path: &str, entries: &[String]) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let norm = normalize_dir(rel_path);
+    for entry in entries {
+        let e = normalize_dir(entry);
+        if e.is_empty() {
+            continue;
+        }
+        if e == "." {
+            return true;
+        }
+        if is_glob_pattern(&e) {
+            if glob_match(&e, &norm) {
+                return true;
+            }
+            if let Some(rest) = e.strip_prefix("**/") {
+                if glob_match(rest, &norm) {
+                    return true;
+                }
+            }
+        } else if norm == e || (norm.starts_with(e.as_str()) && norm.as_bytes().get(e.len()) == Some(&b'/')) {
+            return true;
+        }
+    }
+    false
+}

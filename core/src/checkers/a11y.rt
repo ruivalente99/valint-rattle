@@ -1,0 +1,268 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Accessibility heuristic checker (5 rules, zero-regex implementation).
+
+#![dialect(Rust)]
+
+use crate::checkers::design::find_fixed_font_size;
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lexer::SwiftFile;
+use std::collections::HashSet;
+
+fn find_a11y_labels(line: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let needle = ".accessibilityLabel(";
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(needle) {
+        let pos = from + rel;
+        let after = line[pos + needle.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                let lit = &rest[..end];
+                if !lit.is_empty()
+                    && !lit.contains('\\')
+                    && rest[end + 1..].trim_start().starts_with(')')
+                {
+                    out.push((pos + 1, lit.to_string()));
+                }
+            }
+        }
+        from = pos + needle.len();
+    }
+    out
+}
+
+fn find_view_structs(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in src.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut s = line;
+        for prefix in &["public ", "private ", "internal ", "fileprivate "] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest;
+                break;
+            }
+        }
+        if let Some(after_struct) = s.strip_prefix("struct ") {
+            let mut i = 0;
+            let b = after_struct.as_bytes();
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if i > 0 {
+                let name = &after_struct[..i];
+                let rest = after_struct[i..].trim_start();
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    let after_colon = after_colon.trim_start();
+                    if let Some(after_view) = after_colon.strip_prefix("View") {
+                        if after_view.trim_start().starts_with('{') {
+                            out.push((offset, name.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        offset += raw_line.len() + 1;
+    }
+    out
+}
+
+pub fn check_file(
+    config: &Config,
+    catalog_keys: &HashSet<String>,
+    file: &SwiftFile,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if !config.is_category_enabled(Category::A11y) {
+        return;
+    }
+    let cfg = &config.a11y;
+    if !file_matches_dir_or_glob(&file.rel_path, config.effective_a11y_paths()) {
+        return;
+    }
+
+    let in_kit = !cfg.kit_paths.is_empty() && file_matches_dir_or_glob(&file.rel_path, &cfg.kit_paths);
+    let sev_label = config.severity_for("a11y/unlocalized-label", Category::A11y);
+    let sev_chart = config.severity_for("a11y/silent-chart", Category::A11y);
+    let sev_sensitive = config.severity_for("a11y/unmasked-sensitive-value", Category::A11y);
+    let sev_dep = config.severity_for("a11y/missing-view-dependency", Category::A11y);
+    let sev_fixed_font = config.severity_for("a11y/fixed-font-size", Category::A11y);
+
+    // Silent chart check
+    if sev_chart != Severity::Off
+        && !cfg.chart_marks.is_empty()
+        && cfg.chart_marks.iter().any(|m| file.content.contains(m.as_str()))
+        && !file.content.contains(".accessibilityLabel")
+        && !file
+            .suppressions
+            .is_suppressed(1, "a11y/silent-chart", Category::A11y)
+    {
+        diags.push(Diagnostic::new(
+            file.path.clone(),
+            1,
+            1,
+            "a11y/silent-chart".to_string(),
+            Category::A11y,
+            sev_chart,
+            "chart marks with no .accessibilityLabel — silent for VoiceOver".to_string(),
+        ));
+    }
+
+    let check_label = !config.i18n.catalogs.is_empty() && sev_label != Severity::Off;
+    let check_sensitive = sev_sensitive != Severity::Off && !cfg.sensitive_formatters.is_empty();
+    let check_fixed = sev_fixed_font != Severity::Off;
+
+    if check_label || check_sensitive || check_fixed {
+        let line_count = file.line_count();
+        let mut idx = 0;
+        while idx < line_count {
+            let code_line = file.code_line(idx);
+            let line_no = idx + 1;
+
+            if check_label
+                && code_line.contains(".accessibilityLabel(")
+                && !file.suppressions.is_suppressed(
+                    line_no,
+                    "a11y/unlocalized-label",
+                    Category::A11y,
+                )
+            {
+                for (col, lit) in find_a11y_labels(code_line) {
+                    if catalog_keys.contains(&lit) {
+                        continue;
+                    }
+                    let sev = if in_kit {
+                        if sev_label == Severity::Error {
+                            Severity::Warning
+                        } else {
+                            sev_label
+                        }
+                    } else {
+                        sev_label
+                    };
+                    let msg = if in_kit {
+                        format!("kit a11y label \"{}\" is unlocalized (not in catalog)", lit)
+                    } else {
+                        format!("a11y label \"{}\" is not a catalog key", lit)
+                    };
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        line_no,
+                        col,
+                        "a11y/unlocalized-label".to_string(),
+                        Category::A11y,
+                        sev,
+                        msg,
+                    ));
+                }
+            }
+
+            if check_sensitive
+                && (code_line.contains("accessibilityValue(")
+                    || code_line.contains("accessibilityLabel("))
+                && !file.suppressions.is_suppressed(
+                    line_no,
+                    "a11y/unmasked-sensitive-value",
+                    Category::A11y,
+                )
+            {
+                for rule in &cfg.sensitive_formatters {
+                    if !rule.pattern.is_empty()
+                        && code_line.contains(rule.pattern.as_str())
+                        && !rule.guards.iter().any(|g| code_line.contains(g.as_str()))
+                    {
+                        let msg = rule.message.clone().unwrap_or_else(|| {
+                            "sensitive formatted value in a11y modifier without privacy guard"
+                                .to_string()
+                        });
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            line_no,
+                            1,
+                            "a11y/unmasked-sensitive-value".to_string(),
+                            Category::A11y,
+                            sev_sensitive,
+                            msg,
+                        ));
+                    }
+                }
+            }
+
+            if check_fixed && code_line.contains(".system(") {
+                if let Some(col) = find_fixed_font_size(code_line) {
+                    if !file.suppressions.is_suppressed(
+                        line_no,
+                        "a11y/fixed-font-size",
+                        Category::A11y,
+                    ) {
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            line_no,
+                            col,
+                            "a11y/fixed-font-size".to_string(),
+                            Category::A11y,
+                            sev_fixed_font,
+                            "fixed-size .system(size:) font is Dynamic Type unaware".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            idx += 1;
+        }
+    }
+
+    // Per-view dependency rules
+    if sev_dep != Severity::Off && !cfg.view_dependencies.is_empty() && file.content.contains(": View") {
+        let bounds = find_view_structs(&file.content);
+        for rule in &cfg.view_dependencies {
+            if !rule.paths.is_empty() && !file_matches_dir_or_glob(&file.rel_path, &rule.paths) {
+                continue;
+            }
+            for (i, (start, name)) in bounds.iter().enumerate() {
+                let end = if i + 1 < bounds.len() {
+                    bounds[i + 1].0
+                } else {
+                    file.content.len()
+                };
+                if *start >= file.content.len() {
+                    continue;
+                }
+                let body = &file.content[*start..end.min(file.content.len())];
+                if !rule.trigger.is_empty()
+                    && body.contains(rule.trigger.as_str())
+                    && !body.contains(rule.required.as_str())
+                {
+                    let line_no = file.content[..*start].matches('\n').count() + 1;
+                    if !file.suppressions.is_suppressed(
+                        line_no,
+                        "a11y/missing-view-dependency",
+                        Category::A11y,
+                    ) {
+                        let msg = if rule.message.is_empty() {
+                            format!(
+                                "{} matches `{}` without `{}`",
+                                name, rule.trigger, rule.required
+                            )
+                        } else {
+                            format!("{}: {}", name, rule.message)
+                        };
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            line_no,
+                            1,
+                            "a11y/missing-view-dependency".to_string(),
+                            Category::A11y,
+                            sev_dep,
+                            msg,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}

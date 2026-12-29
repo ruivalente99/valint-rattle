@@ -1,0 +1,743 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Hardcoded UI string, verbatim copy, forbidden ignore, and comment-language checker.
+
+#![dialect(Rust)]
+
+use crate::checkers::i18n::{normalize_format, SLOT};
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lang::{has_portuguese_accents, matches_expected_language};
+use crate::lexer::{SwiftFile, Token, TokenKind};
+use std::collections::{HashMap, HashSet};
+
+const DEFAULT_UI_CALLS: &[&str] = &[
+    "Text",
+    "Button",
+    "Label",
+    "Section",
+    "Picker",
+    "Toggle",
+    "TextField",
+    "SecureField",
+    "Menu",
+    "LabeledContent",
+    "DisclosureGroup",
+    "ContentUnavailableView",
+    "ProgressView",
+    "ShareLink",
+    "Link",
+    "ControlWidgetButton",
+    "ControlWidgetToggle",
+    "Gauge",
+    "Tab",
+    "TypeDisplayRepresentation",
+    "DisplayRepresentation",
+    "LocalizedStringKey",
+    "LocalizedStringResource",
+];
+
+const DEFAULT_UI_MODIFIERS: &[&str] = &[
+    "navigationTitle",
+    "navigationSubtitle",
+    "alert",
+    "confirmationDialog",
+    "accessibilityLabel",
+    "accessibilityHint",
+    "accessibilityValue",
+    "help",
+    "displayName",
+    "description",
+    "configurationDisplayName",
+    "searchable",
+    "badge",
+    "value",
+];
+
+const LOCALIZING_IDENTS: &[&str] = &[
+    "Text",
+    "ExpandableText",
+    "Button",
+    "Label",
+    "Section",
+    "Toggle",
+    "TonePill",
+    "EmptyStateView",
+];
+
+const LOCALIZING_MODIFIERS: &[&str] = &[
+    "navigationTitle",
+    "accessibilityLabel",
+    "accessibilityHint",
+    "help",
+];
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn unescape_swift(value: &str) -> String {
+    if !value.contains('\\') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+fn strip_interpolations(value: &str) -> String {
+    if !value.contains("\\(") {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let chars: Vec<char> = value.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '(' {
+                    depth += 1;
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_copy(value: &str) -> bool {
+    if value.contains("\\(") || value.trim().is_empty() {
+        return false;
+    }
+    if has_portuguese_accents(value) {
+        return true;
+    }
+    // Skip SQL statements
+    const SQL: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "PRAGMA", "ALTER"];
+    for kw in SQL {
+        if let Some(rest) = value.strip_prefix(kw) {
+            if rest.is_empty() || !is_word_byte(rest.as_bytes()[0]) {
+                return false;
+            }
+        }
+    }
+    // Skip pure symbols/numbers/punctuation
+    if !value.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // Skip hex colors like #FF00AA
+    if let Some(hex) = value.strip_prefix('#') {
+        if (3..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    // Skip printf specifier only
+    if value.len() == 2 && value.starts_with('%') {
+        return false;
+    }
+    // Skip dotted/slashed/hyphenated lowercase identifiers (e.g. SF Symbols "gear.circle")
+    if value.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/')
+    }) && value.chars().any(|c| matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return false;
+    }
+    // Skip single lowercase camelCase word (e.g. "cancelButton")
+    if value.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase()) && !value.contains(' ') {
+        return false;
+    }
+    // Skip ALL_CAPS identifiers/codes
+    if value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        return false;
+    }
+    // Skip PascalCase single token without spaces
+    if !value.contains(' ') && value.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        let caps = value.bytes().filter(|b| b.is_ascii_uppercase()).count();
+        if caps >= 2 {
+            return false;
+        }
+    }
+
+    value.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) || value.contains(' ')
+}
+
+fn is_static_verbatim_ok(value: &str) -> bool {
+    // Allow purely symbolic/numeric/date/punctuation strings
+    if !value.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    false
+}
+
+fn strip_comment_delims(text: &str) -> &str {
+    let s = text.trim();
+    if let Some(rest) = s.strip_prefix("///") {
+        return rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("//") {
+        return rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("/*") {
+        return rest.strip_suffix("*/").unwrap_or(rest).trim();
+    }
+    s
+}
+
+fn line_has_ui_call(line: &str, extra: &[String]) -> bool {
+    if line.contains("String(") && line.contains("localized:") {
+        return true;
+    }
+    for name in DEFAULT_UI_CALLS {
+        if find_call(line, name, false) {
+            return true;
+        }
+    }
+    for m in DEFAULT_UI_MODIFIERS {
+        if find_call(line, m, true) {
+            return true;
+        }
+    }
+    for item in extra {
+        if find_call(line, item, false) || find_call(line, item, true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_call(line: &str, name: &str, require_dot: bool) -> bool {
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(name) {
+        let pos = from + rel;
+        let left_ok = if require_dot {
+            pos > 0 && line.as_bytes()[pos - 1] == b'.'
+        } else {
+            pos == 0 || !is_word_byte(line.as_bytes()[pos - 1])
+        };
+        if left_ok {
+            let after = line[pos + name.len()..].trim_start();
+            if after.starts_with('(') {
+                return true;
+            }
+        }
+        from = pos + name.len();
+    }
+    false
+}
+
+fn is_non_ui_line(line: &str, extra_patterns: &[String]) -> bool {
+    if line.contains("Logger(")
+        || line.contains("lastError =")
+        || line.contains("assert(")
+        || line.contains("assertionFailure(")
+        || line.contains("precondition(")
+        || line.contains("fatalError(")
+        || line.contains("Failure(")
+        || line.contains("NSPredicate(")
+        || line.contains("debugDescription:")
+        || line.contains("#Preview(")
+    {
+        return true;
+    }
+    if line.contains("Log.") || line.contains("log.") || line.contains("logger.") {
+        return true;
+    }
+    for pat in extra_patterns {
+        if !pat.is_empty() && line.contains(pat.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_verbatim_literals(line: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("Text(") {
+        let pos = from + rel;
+        let left_ok = pos == 0 || !is_word_byte(line.as_bytes()[pos - 1]);
+        if left_ok {
+            let after = line[pos + "Text(".len()..].trim_start();
+            if let Some(after_label) = after.strip_prefix("verbatim:") {
+                let after_label = after_label.trim_start();
+                if let Some(str_rest) = after_label.strip_prefix('"') {
+                    let mut end = 0;
+                    let mut escaped = false;
+                    let bytes = str_rest.as_bytes();
+                    let mut closed = false;
+                    while end < bytes.len() {
+                        if escaped {
+                            escaped = false;
+                        } else if bytes[end] == b'\\' {
+                            escaped = true;
+                        } else if bytes[end] == b'"' {
+                            closed = true;
+                            break;
+                        }
+                        end += 1;
+                    }
+                    if closed && str_rest[end + 1..].trim_start().starts_with(')') {
+                        out.push((pos + 1, str_rest[..end].to_string()));
+                    }
+                }
+            }
+        }
+        from = pos + "Text(".len();
+    }
+    out
+}
+
+fn find_bare_string_arg(line: &str, extra: &[String]) -> Option<(usize, String)> {
+    let mut names: Vec<&str> = LOCALIZING_IDENTS.to_vec();
+    for item in extra {
+        if !item.contains('.') && item.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
+            names.push(item.as_str());
+        }
+    }
+    for name in names {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(name) {
+            let pos = from + rel;
+            let left_ok = pos == 0 || !is_word_byte(line.as_bytes()[pos - 1]);
+            if left_ok {
+                let after = &line[pos + name.len()..];
+                if let Some(inside) = after.strip_prefix('(') {
+                    let arg = inside.trim_start();
+                    if let Some(first) = arg.as_bytes().first() {
+                        if first.is_ascii_lowercase() {
+                            let mut i = 0;
+                            let b = arg.as_bytes();
+                            while i < b.len() && b[i].is_ascii_alphanumeric() {
+                                i += 1;
+                            }
+                            let tail = arg[i..].trim_start();
+                            if tail.starts_with(',') || tail.starts_with(')') {
+                                return Some((pos + 1, arg[..i].to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            from = pos + name.len();
+        }
+    }
+    for m in LOCALIZING_MODIFIERS {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(m) {
+            let pos = from + rel;
+            if pos > 0 && line.as_bytes()[pos - 1] == b'.' {
+                let after = &line[pos + m.len()..];
+                if let Some(inside) = after.strip_prefix('(') {
+                    let arg = inside.trim_start();
+                    if let Some(first) = arg.as_bytes().first() {
+                        if first.is_ascii_lowercase() {
+                            let mut i = 0;
+                            let b = arg.as_bytes();
+                            while i < b.len() && b[i].is_ascii_alphanumeric() {
+                                i += 1;
+                            }
+                            let tail = arg[i..].trim_start();
+                            if tail.starts_with(',') || tail.starts_with(')') {
+                                return Some((pos + 1, arg[..i].to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            from = pos + m.len();
+        }
+    }
+    None
+}
+
+fn string_literals_from_tokens(src: &str, tokens: &[Token]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut interp_depth = 0usize;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match tok.kind {
+            TokenKind::StringSegment if interp_depth == 0 => {
+                let line = tok.line;
+                let col = tok.col;
+                let mut combined = tok.text(src).to_string();
+                let mut j = i + 1;
+                let mut local_depth = 0usize;
+                while j < tokens.len() {
+                    let t = &tokens[j];
+                    match t.kind {
+                        TokenKind::StringInterpStart => {
+                            local_depth += 1;
+                            combined.push_str(t.text(src));
+                            j += 1;
+                        }
+                        TokenKind::StringInterpEnd if local_depth > 0 => {
+                            local_depth -= 1;
+                            combined.push_str(t.text(src));
+                            j += 1;
+                            if local_depth == 0
+                                && j < tokens.len()
+                                && tokens[j].kind == TokenKind::StringSegment
+                            {
+                                combined.push_str(tokens[j].text(src));
+                                j += 1;
+                                if j < tokens.len()
+                                    && tokens[j].kind == TokenKind::StringInterpStart
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        TokenKind::StringSegment if local_depth == 0 => break,
+                        _ if local_depth > 0 => {
+                            if t.kind == TokenKind::StringSegment {
+                                combined.push('"');
+                                combined.push_str(t.text(src));
+                                combined.push('"');
+                            } else {
+                                combined.push_str(t.text(src));
+                            }
+                            j += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if !combined.contains('\n') {
+                    out.push((line, col, combined));
+                }
+                i = j;
+            }
+            TokenKind::StringInterpStart => {
+                interp_depth += 1;
+                i += 1;
+            }
+            TokenKind::StringInterpEnd => {
+                interp_depth = interp_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    out
+}
+
+fn scan_string_var_decls(line: &str, out: &mut HashMap<String, bool>) {
+    // Check `let name: String` / `var name: LocalizedStringKey`
+    for kw in &["let ", "var "] {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(kw) {
+            let after = line[from + rel + kw.len()..].trim_start();
+            let b = after.as_bytes();
+            let mut i = 0;
+            while i < b.len() && is_word_byte(b[i]) {
+                i += 1;
+            }
+            if i > 0 {
+                let ident = &after[..i];
+                let rest = after[i..].trim_start();
+                if let Some(ty) = rest.strip_prefix(':') {
+                    let ty = ty.trim_start();
+                    if ty.starts_with("String") {
+                        let tail = &ty["String".len()..];
+                        if tail.is_empty() || !is_word_byte(tail.as_bytes()[0]) {
+                            out.insert(ident.to_string(), false);
+                        }
+                    } else if ty.starts_with("LocalizedString") {
+                        out.insert(ident.to_string(), true);
+                    }
+                } else if let Some(rhs) = rest.strip_prefix('=') {
+                    if rhs.trim_start().starts_with('"') {
+                        out.insert(ident.to_string(), false);
+                    }
+                }
+            }
+            from += rel + kw.len();
+        }
+    }
+}
+
+pub fn check_file(
+    config: &Config,
+    catalog_keys: &HashSet<String>,
+    file: &SwiftFile,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if !config.is_category_enabled(Category::Strings) {
+        return;
+    }
+    let cfg = &config.strings;
+    let in_ui = file_matches_dir_or_glob(&file.rel_path, config.effective_ui_paths());
+    let in_comments = file_matches_dir_or_glob(&file.rel_path, config.effective_comment_paths());
+    if !in_ui && !in_comments {
+        return;
+    }
+
+    let sev_forbidden = config.severity_for("strings/forbidden-ignore", Category::Strings);
+    let sev_comment_lang = config.severity_for("strings/comment-language", Category::Strings);
+    let sev_comment_len = config.severity_for("strings/comment-length", Category::Strings);
+    let sev_unlocalized = config.severity_for("strings/unlocalized-label", Category::Strings);
+    let sev_verbatim = config.severity_for("strings/verbatim-static", Category::Strings);
+    let sev_bare_string =
+        config.severity_for("strings/bare-string-in-localizing-api", Category::Strings);
+
+    // Forbidden ignore markers
+    if in_comments && sev_forbidden != Severity::Off {
+        for fm in &file.suppressions.forbidden_markers {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                fm.line,
+                fm.col,
+                "strings/forbidden-ignore".to_string(),
+                Category::Strings,
+                sev_forbidden,
+                format!(
+                    "`{}` is forbidden; localize all labels or use Text(verbatim:) for dynamic data",
+                    fm.marker
+                ),
+            ));
+        }
+    }
+
+    // Comment language & max consecutive comment block length
+    if in_comments
+        && ((cfg.comment_language.is_some() && sev_comment_lang != Severity::Off)
+            || (cfg.max_comment_lines.is_some() && sev_comment_len != Severity::Off))
+    {
+        let mut consecutive_start = 0usize;
+        let mut consecutive_count = 0usize;
+        let mut last_comment_line = 0usize;
+
+        for tok in &file.tokens {
+            if !matches!(tok.kind, TokenKind::LineComment | TokenKind::BlockComment) {
+                continue;
+            }
+            if let Some(ref expected) = cfg.comment_language {
+                if sev_comment_lang != Severity::Off
+                    && !file.suppressions.is_suppressed(
+                        tok.line,
+                        "strings/comment-language",
+                        Category::Strings,
+                    )
+                {
+                    let body = strip_comment_delims(file.token_text(tok));
+                    if !body.is_empty() && !matches_expected_language(body, expected, true) {
+                        let preview: String = body.chars().take(80).collect();
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            tok.line,
+                            tok.col,
+                            "strings/comment-language".to_string(),
+                            Category::Strings,
+                            sev_comment_lang,
+                            format!("comment must be in `{}`: {}", expected, preview),
+                        ));
+                    }
+                }
+            }
+            if let Some(max_lines) = cfg.max_comment_lines {
+                if tok.kind == TokenKind::LineComment {
+                    if last_comment_line > 0 && tok.line == last_comment_line + 1 {
+                        consecutive_count += 1;
+                    } else {
+                        if consecutive_count > max_lines && sev_comment_len != Severity::Off {
+                            diags.push(Diagnostic::new(
+                                file.path.clone(),
+                                consecutive_start,
+                                1,
+                                "strings/comment-length".to_string(),
+                                Category::Strings,
+                                sev_comment_len,
+                                format!(
+                                    "comment block has {} lines (max {})",
+                                    consecutive_count, max_lines
+                                ),
+                            ));
+                        }
+                        consecutive_start = tok.line;
+                        consecutive_count = 1;
+                    }
+                    last_comment_line = tok.line;
+                }
+            }
+        }
+        if let Some(max_lines) = cfg.max_comment_lines {
+            if consecutive_count > max_lines && sev_comment_len != Severity::Off {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    consecutive_start,
+                    1,
+                    "strings/comment-length".to_string(),
+                    Category::Strings,
+                    sev_comment_len,
+                    format!(
+                        "comment block has {} lines (max {})",
+                        consecutive_count, max_lines
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !in_ui || cfg.skip_ui_files.iter().any(|s| s == &file.file_name) {
+        return;
+    }
+
+    // `Text(verbatim: "...")` static copy check
+    let line_count = file.line_count();
+    if sev_verbatim != Severity::Off {
+        let mut idx = 0;
+        while idx < line_count {
+            let line = file.code_line(idx);
+            let line_no = idx + 1;
+            if line.contains("verbatim:")
+                && !file.suppressions.is_suppressed(
+                    line_no,
+                    "strings/verbatim-static",
+                    Category::Strings,
+                )
+            {
+                for (col, raw_lit) in find_verbatim_literals(line) {
+                    if !raw_lit.contains("\\(")
+                        && !is_static_verbatim_ok(&unescape_swift(&raw_lit))
+                    {
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            line_no,
+                            col,
+                            "strings/verbatim-static".to_string(),
+                            Category::Strings,
+                            sev_verbatim,
+                            format!(
+                                "Text(verbatim: \"{}\") bypasses localization",
+                                raw_lit
+                            ),
+                        ));
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    // Unlocalized UI string literals (only when catalogs are configured)
+    if !config.i18n.catalogs.is_empty() && sev_unlocalized != Severity::Off {
+        let literals = string_literals_from_tokens(&file.content, &file.tokens);
+        for (line_no, col, raw_lit) in literals {
+            let code_line = file.code_line(line_no.saturating_sub(1));
+            if code_line.trim_start().starts_with("import ") {
+                continue;
+            }
+            if is_non_ui_line(code_line, &cfg.non_ui_line_patterns) {
+                continue;
+            }
+            if !line_has_ui_call(code_line, &cfg.extra_ui_calls) {
+                continue;
+            }
+            if file.suppressions.is_suppressed(
+                line_no,
+                "strings/unlocalized-label",
+                Category::Strings,
+            ) {
+                continue;
+            }
+            let unescaped = unescape_swift(&raw_lit);
+            let has_interp = unescaped.contains("\\(");
+            if has_interp {
+                let norm = normalize_format(&unescaped);
+                let stripped = strip_interpolations(&unescaped);
+                if norm.trim() == SLOT.to_string().as_str()
+                    || !stripped.chars().any(|c| c.is_alphabetic())
+                {
+                    continue;
+                }
+                if !catalog_keys.contains(&norm) {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        line_no,
+                        col,
+                        "strings/unlocalized-label".to_string(),
+                        Category::Strings,
+                        sev_unlocalized,
+                        format!("interpolated UI string \"{}\" is not in any catalog", raw_lit),
+                    ));
+                }
+            } else if is_copy(&unescaped) && !catalog_keys.contains(&normalize_format(&unescaped)) {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    line_no,
+                    col,
+                    "strings/unlocalized-label".to_string(),
+                    Category::Strings,
+                    sev_unlocalized,
+                    format!("hardcoded UI string \"{}\" is not in any catalog", raw_lit),
+                ));
+            }
+        }
+    }
+
+    // Bare `String` variable passed to localizing API
+    if sev_bare_string != Severity::Off {
+        let mut var_is_localized: HashMap<String, bool> = HashMap::new();
+        let mut idx = 0;
+        while idx < line_count {
+            let line = file.code_line(idx);
+            let line_no = idx + 1;
+            if line.contains("let ") || line.contains("var ") {
+                scan_string_var_decls(line, &mut var_is_localized);
+            }
+            if !var_is_localized.is_empty()
+                && !file.suppressions.is_suppressed(
+                    line_no,
+                    "strings/bare-string-in-localizing-api",
+                    Category::Strings,
+                )
+            {
+                if let Some((col, ident)) = find_bare_string_arg(line, &cfg.extra_ui_calls) {
+                    if let Some(&is_loc) = var_is_localized.get(&ident) {
+                        if !is_loc {
+                            diags.push(Diagnostic::new(
+                                file.path.clone(),
+                                line_no,
+                                col,
+                                "strings/bare-string-in-localizing-api".to_string(),
+                                Category::Strings,
+                                sev_bare_string,
+                                format!(
+                                    "bare String variable `{}` passed to localizing API — wrap with Text(verbatim:) or localize",
+                                    ident
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+}

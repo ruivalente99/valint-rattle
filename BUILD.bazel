@@ -1,0 +1,11 @@
+alias(
+    name = "valint",
+    actual = "//cli:valint",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "valint_core",
+    actual = "//core:valint_core",
+    visibility = ["//visibility:public"],
+)

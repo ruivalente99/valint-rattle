@@ -1,0 +1,623 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Swift & SwiftUI best-practice checker (12 rules, zero-regex implementation).
+
+#![dialect(Rust)]
+
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lexer::{SwiftFile, Token, TokenKind};
+
+/// Returns true if token at `sig_pos` is a postfix force-unwrap `!`
+/// (not `!=`, not prefix `!`, not `try!`/`as!`, not IUO type annotation).
+pub fn is_force_unwrap(src: &str, toks: &[Token], sig: &[usize], sig_pos: usize) -> bool {
+    let tok = &toks[sig[sig_pos]];
+    if tok.kind != TokenKind::Punct || tok.text(src) != "!" {
+        return false;
+    }
+    if sig_pos == 0 {
+        return false;
+    }
+    let prev = &toks[sig[sig_pos - 1]];
+    if prev.end != tok.start {
+        return false;
+    }
+    let prev_text = prev.text(src);
+    if prev.kind == TokenKind::Ident && matches!(prev_text, "try" | "as") {
+        return false;
+    }
+    let valid_prev = matches!(prev.kind, TokenKind::Ident | TokenKind::StringSegment)
+        || (prev.kind == TokenKind::Punct && matches!(prev_text, ")" | "]" | "}"));
+    if !valid_prev {
+        return false;
+    }
+    if sig_pos + 1 < sig.len() {
+        let next = &toks[sig[sig_pos + 1]];
+        if next.start == tok.end && next.kind == TokenKind::Punct && next.text(src) == "=" {
+            return false;
+        }
+    }
+    if sig_pos >= 2 {
+        let prev2 = &toks[sig[sig_pos - 2]];
+        let prev2_text = prev2.text(src);
+        if prev2.kind == TokenKind::Punct && prev2_text == ":" {
+            return false;
+        }
+        if prev2.kind == TokenKind::Punct && prev2_text == ">" && sig_pos >= 3 {
+            let prev3 = &toks[sig[sig_pos - 3]];
+            if prev3.kind == TokenKind::Punct && prev3.text(src) == "-" {
+                return false;
+            }
+        }
+    }
+    if prev.kind == TokenKind::Ident
+        && prev_text
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        let next_is_member_or_call = sig_pos + 1 < sig.len()
+            && toks[sig[sig_pos + 1]].start == tok.end
+            && matches!(toks[sig[sig_pos + 1]].text(src), "." | "(" | "[");
+        if !next_is_member_or_call {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_word(haystack: &str, word: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return None;
+    }
+    let mut from = 0;
+    while from + wb.len() <= hb.len() {
+        let Some(rel) = haystack[from..].find(word) else {
+            return None;
+        };
+        let pos = from + rel;
+        let left_ok = pos == 0 || !is_word_byte(hb[pos - 1]);
+        let right_idx = pos + wb.len();
+        let right_ok = right_idx == hb.len() || !is_word_byte(hb[right_idx]);
+        if left_ok && right_ok {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+fn find_call_word(haystack: &str, word: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = find_word(&haystack[from..], word) {
+        let pos = from + rel;
+        let after = haystack[pos + word.len()..].trim_start();
+        if after.starts_with('(') {
+            return Some(pos);
+        }
+        from = pos + word.len();
+    }
+    None
+}
+
+fn find_todo_tag(text: &str) -> Option<&'static str> {
+    for tag in &["TODO", "FIXME", "HACK"] {
+        if let Some(pos) = find_word(text, tag) {
+            let after = text[pos + tag.len()..].trim_start();
+            if after.starts_with(':') {
+                return Some(tag);
+            }
+        }
+    }
+    None
+}
+
+fn has_unchecked_concurrency(line: &str) -> bool {
+    if let Some(pos) = line.find("@unchecked") {
+        let after = line[pos + "@unchecked".len()..].trim_start();
+        if let Some(rest) = after.strip_prefix("Sendable") {
+            if rest.is_empty() || !is_word_byte(rest.as_bytes()[0]) {
+                return true;
+            }
+        }
+    }
+    if let Some(pos) = find_word(line, "nonisolated") {
+        let after = line[pos + "nonisolated".len()..].trim_start();
+        if let Some(inner) = after.strip_prefix('(') {
+            let inner = inner.trim_start();
+            if let Some(after_unsafe) = inner.strip_prefix("unsafe") {
+                if after_unsafe.trim_start().starts_with(')') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn skip_ws_and_attr(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with('@') {
+            return s;
+        }
+        let mut i = 1;
+        let b = s.as_bytes();
+        while i < b.len() && is_word_byte(b[i]) {
+            i += 1;
+        }
+        s = &s[i..];
+        if s.starts_with('(') {
+            let mut depth = 0usize;
+            let mut end = 0usize;
+            for (idx, ch) in s.char_indices() {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = idx + 1;
+                        break;
+                    }
+                }
+            }
+            if end > 0 {
+                s = &s[end..];
+            } else {
+                return "";
+            }
+        }
+    }
+}
+
+fn parse_ident_prefix(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    if i > 0 {
+        Some(&s[..i])
+    } else {
+        None
+    }
+}
+
+fn parse_type_decl(line: &str) -> Option<String> {
+    if line.contains("typealias") || line.contains("case ") {
+        return None;
+    }
+    let mut s = line.trim_start();
+    const MODS: &[&str] = &[
+        "public", "private", "internal", "fileprivate", "open", "final", "indirect", "actor",
+    ];
+    loop {
+        let Some(word) = parse_ident_prefix(s) else {
+            return None;
+        };
+        if matches!(word, "struct" | "class" | "enum" | "actor") {
+            let after = s[word.len()..].trim_start();
+            return parse_ident_prefix(after).map(|n| n.to_string());
+        }
+        if MODS.contains(&word) {
+            let after = &s[word.len()..];
+            if after.starts_with(' ') || after.starts_with('\t') {
+                s = after.trim_start();
+                continue;
+            }
+        }
+        return None;
+    }
+}
+
+fn parse_func_decl(line: &str) -> Option<String> {
+    let mut s = skip_ws_and_attr(line);
+    const MODS: &[&str] = &[
+        "public", "private", "internal", "fileprivate", "open", "static", "class", "override",
+        "mutating", "nonmutating", "nonisolated", "final",
+    ];
+    loop {
+        let Some(word) = parse_ident_prefix(s) else {
+            return None;
+        };
+        if word == "func" {
+            let after = s[word.len()..].trim_start();
+            return parse_ident_prefix(after).map(|n| n.to_string());
+        }
+        if MODS.contains(&word) {
+            let after = &s[word.len()..];
+            if after.starts_with(' ') || after.starts_with('\t') {
+                s = after.trim_start();
+                continue;
+            }
+        }
+        return None;
+    }
+}
+
+struct OpenScope {
+    is_type: bool,
+    name: String,
+    start_line: usize,
+    brace_depth: usize,
+}
+
+pub fn check_file(config: &Config, file: &SwiftFile, diags: &mut Vec<Diagnostic>) {
+    if !config.is_category_enabled(Category::Swift) {
+        return;
+    }
+    let paths = config.effective_swift_paths();
+    if !file_matches_dir_or_glob(&file.rel_path, paths) {
+        return;
+    }
+
+    let cfg = &config.swift;
+    let sev_force_try = config.severity_for("swift/force-try", Category::Swift);
+    let sev_force_cast = config.severity_for("swift/force-cast", Category::Swift);
+    let sev_force_unwrap = config.severity_for("swift/force-unwrap", Category::Swift);
+    let sev_fatal = config.severity_for("swift/fatal-error", Category::Swift);
+    let sev_empty_catch = config.severity_for("swift/empty-catch", Category::Swift);
+    let sev_dispatch = config.severity_for("swift/dispatch-main", Category::Swift);
+    let sev_any_view = config.severity_for("swift/any-view", Category::Swift);
+    let sev_unchecked = config.severity_for("swift/unchecked-concurrency", Category::Swift);
+    let sev_file_len = config.severity_for("swift/file-length", Category::Swift);
+    let sev_func_len = config.severity_for("swift/function-length", Category::Swift);
+    let sev_type_len = config.severity_for("swift/type-length", Category::Swift);
+    let sev_todo = config.severity_for("swift/todo-comment", Category::Swift);
+
+    // File length
+    if cfg.max_file_lines > 0
+        && sev_file_len != Severity::Off
+        && file.line_count() > cfg.max_file_lines
+        && !file
+            .suppressions
+            .is_suppressed(1, "swift/file-length", Category::Swift)
+    {
+        diags.push(Diagnostic::new(
+            file.path.clone(),
+            1,
+            1,
+            "swift/file-length".to_string(),
+            Category::Swift,
+            sev_file_len,
+            format!(
+                "file has {} lines (max {})",
+                file.line_count(),
+                cfg.max_file_lines
+            ),
+        ));
+    }
+
+    // TODO / FIXME / HACK comments
+    if sev_todo != Severity::Off {
+        for tok in &file.tokens {
+            if !matches!(tok.kind, TokenKind::LineComment | TokenKind::BlockComment) {
+                continue;
+            }
+            let text = file.token_text(tok);
+            if let Some(tag) = find_todo_tag(text) {
+                if !file
+                    .suppressions
+                    .is_suppressed(tok.line, "swift/todo-comment", Category::Swift)
+                {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        tok.line,
+                        tok.col,
+                        "swift/todo-comment".to_string(),
+                        Category::Swift,
+                        sev_todo,
+                        format!("{} comment remaining", tag),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Token-based checks: force-try, force-cast, force-unwrap, empty-catch
+    if sev_force_try != Severity::Off
+        || sev_force_cast != Severity::Off
+        || sev_force_unwrap != Severity::Off
+        || sev_empty_catch != Severity::Off
+    {
+        let toks = &file.tokens;
+        let sig = &file.sig_tokens;
+        let src = &file.content;
+
+        for (pos, &ti) in sig.iter().enumerate() {
+            let tok = &toks[ti];
+
+            if tok.kind == TokenKind::Punct && tok.text(src) == "!" && pos > 0 {
+                let prev = &toks[sig[pos - 1]];
+                if prev.end == tok.start && prev.kind == TokenKind::Ident && prev.text(src) == "try" {
+                    if sev_force_try != Severity::Off
+                        && !file
+                            .suppressions
+                            .is_suppressed(prev.line, "swift/force-try", Category::Swift)
+                    {
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            prev.line,
+                            prev.col,
+                            "swift/force-try".to_string(),
+                            Category::Swift,
+                            sev_force_try,
+                            "avoid `try!` — handle the error explicitly".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                if prev.end == tok.start && prev.kind == TokenKind::Ident && prev.text(src) == "as" {
+                    if sev_force_cast != Severity::Off
+                        && !file
+                            .suppressions
+                            .is_suppressed(prev.line, "swift/force-cast", Category::Swift)
+                    {
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            prev.line,
+                            prev.col,
+                            "swift/force-cast".to_string(),
+                            Category::Swift,
+                            sev_force_cast,
+                            "avoid `as!` — use `as?` with safe fallback".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                if sev_force_unwrap != Severity::Off
+                    && is_force_unwrap(src, toks, sig, pos)
+                    && !file
+                        .suppressions
+                        .is_suppressed(tok.line, "swift/force-unwrap", Category::Swift)
+                {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        tok.line,
+                        tok.col,
+                        "swift/force-unwrap".to_string(),
+                        Category::Swift,
+                        sev_force_unwrap,
+                        "avoid force-unwrap `!` — unwrap safely with `guard let` / `if let`"
+                            .to_string(),
+                    ));
+                }
+            }
+
+            if sev_empty_catch != Severity::Off
+                && tok.kind == TokenKind::Ident
+                && tok.text(src) == "catch"
+            {
+                let mut j = pos + 1;
+                while j < sig.len() {
+                    let t = toks[sig[j]].text(src);
+                    if t == "{" || t == ";" {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j + 1 < sig.len()
+                    && toks[sig[j]].text(src) == "{"
+                    && toks[sig[j + 1]].text(src) == "}"
+                {
+                    let open_idx = sig[j];
+                    let close_idx = sig[j + 1];
+                    let has_comment_inside = toks[open_idx + 1..close_idx].iter().any(|t| {
+                        matches!(t.kind, TokenKind::LineComment | TokenKind::BlockComment)
+                    });
+                    if !has_comment_inside
+                        && !file
+                            .suppressions
+                            .is_suppressed(tok.line, "swift/empty-catch", Category::Swift)
+                    {
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            tok.line,
+                            tok.col,
+                            "swift/empty-catch".to_string(),
+                            Category::Swift,
+                            sev_empty_catch,
+                            "empty `catch` block silently swallows error".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Line-based & scope-length checks
+    let mut brace_depth = 0usize;
+    let mut pending_type: Option<(String, usize)> = None;
+    let mut pending_func: Option<(String, usize)> = None;
+    let mut scopes: Vec<OpenScope> = Vec::new();
+    let line_count = file.line_count();
+    let mut idx = 0;
+
+    while idx < line_count {
+        let code_line = file.code_line(idx);
+        let line_no = idx + 1;
+
+        if sev_fatal != Severity::Off
+            && find_call_word(code_line, "fatalError").is_some()
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "swift/fatal-error", Category::Swift)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                line_no,
+                1,
+                "swift/fatal-error".to_string(),
+                Category::Swift,
+                sev_fatal,
+                "avoid `fatalError(...)` in production code".to_string(),
+            ));
+        }
+
+        if sev_dispatch != Severity::Off
+            && find_word(code_line, "DispatchQueue.main.async").is_some()
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "swift/dispatch-main", Category::Swift)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                line_no,
+                1,
+                "swift/dispatch-main".to_string(),
+                Category::Swift,
+                sev_dispatch,
+                "prefer `@MainActor` / Swift Concurrency over `DispatchQueue.main.async`"
+                    .to_string(),
+            ));
+        }
+
+        if sev_any_view != Severity::Off
+            && find_call_word(code_line, "AnyView").is_some()
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "swift/any-view", Category::Swift)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                line_no,
+                1,
+                "swift/any-view".to_string(),
+                Category::Swift,
+                sev_any_view,
+                "avoid `AnyView` — prefer `@ViewBuilder` or generic views".to_string(),
+            ));
+        }
+
+        if sev_unchecked != Severity::Off
+            && has_unchecked_concurrency(code_line)
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "swift/unchecked-concurrency", Category::Swift)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                line_no,
+                1,
+                "swift/unchecked-concurrency".to_string(),
+                Category::Swift,
+                sev_unchecked,
+                "unchecked concurrency marker bypasses Sendable checks".to_string(),
+            ));
+        }
+
+        if (cfg.max_type_lines > 0 && sev_type_len != Severity::Off)
+            || (cfg.max_function_lines > 0 && sev_func_len != Severity::Off)
+        {
+            if let Some(name) = parse_type_decl(code_line) {
+                pending_type = Some((name, line_no));
+            } else if let Some(name) = parse_func_decl(code_line) {
+                pending_func = Some((name, line_no));
+            }
+
+            if code_line.contains('{') || code_line.contains('}') {
+                let mut in_str = false;
+                let mut escaped = false;
+                for ch in code_line.chars() {
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_str = true;
+                        continue;
+                    }
+                    if ch == '{' {
+                        brace_depth += 1;
+                        if let Some((name, start_line)) = pending_type.take() {
+                            scopes.push(OpenScope {
+                                is_type: true,
+                                name,
+                                start_line,
+                                brace_depth,
+                            });
+                        } else if let Some((name, start_line)) = pending_func.take() {
+                            scopes.push(OpenScope {
+                                is_type: false,
+                                name,
+                                start_line,
+                                brace_depth,
+                            });
+                        }
+                    } else if ch == '}' {
+                        while let Some(last) = scopes.last() {
+                            if last.brace_depth == brace_depth {
+                                let scope = scopes.pop().unwrap();
+                                let span = line_no.saturating_sub(scope.start_line) + 1;
+                                if scope.is_type
+                                    && cfg.max_type_lines > 0
+                                    && sev_type_len != Severity::Off
+                                    && span > cfg.max_type_lines
+                                    && !file.suppressions.is_suppressed(
+                                        scope.start_line,
+                                        "swift/type-length",
+                                        Category::Swift,
+                                    )
+                                {
+                                    diags.push(Diagnostic::new(
+                                        file.path.clone(),
+                                        scope.start_line,
+                                        1,
+                                        "swift/type-length".to_string(),
+                                        Category::Swift,
+                                        sev_type_len,
+                                        format!(
+                                            "type `{}` spans {} lines (max {})",
+                                            scope.name, span, cfg.max_type_lines
+                                        ),
+                                    ));
+                                } else if !scope.is_type
+                                    && cfg.max_function_lines > 0
+                                    && sev_func_len != Severity::Off
+                                    && span > cfg.max_function_lines
+                                    && !file.suppressions.is_suppressed(
+                                        scope.start_line,
+                                        "swift/function-length",
+                                        Category::Swift,
+                                    )
+                                {
+                                    diags.push(Diagnostic::new(
+                                        file.path.clone(),
+                                        scope.start_line,
+                                        1,
+                                        "swift/function-length".to_string(),
+                                        Category::Swift,
+                                        sev_func_len,
+                                        format!(
+                                            "func `{}` spans {} lines (max {})",
+                                            scope.name, span, cfg.max_function_lines
+                                        ),
+                                    ));
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        idx += 1;
+    }
+}

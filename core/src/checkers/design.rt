@@ -1,0 +1,460 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Design-token checker (8 rules, zero-regex scanner over comment/string-masked Swift code).
+
+#![dialect(Rust)]
+
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lexer::{slice_line_at, SwiftFile, TokenKind};
+
+fn mask_strings_and_regexes(file: &SwiftFile) -> String {
+    let mut masked = file.code.as_bytes().to_vec();
+    for tok in &file.tokens {
+        if matches!(tok.kind, TokenKind::StringSegment | TokenKind::RegexLiteral) {
+            let mut k = tok.start;
+            let limit = if tok.end < masked.len() {
+                tok.end
+            } else {
+                masked.len()
+            };
+            while k < limit {
+                if masked[k] != b'\n' && masked[k] != b'\r' {
+                    masked[k] = b' ';
+                }
+                k += 1;
+            }
+        }
+    }
+    String::from_utf8(masked).expect("ASCII space masking preserves valid UTF-8")
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn read_number_prefix(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else if i == 0 && b.len() >= 2 && b[0] == b'.' && b[1].is_ascii_digit() {
+        i = 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == 0 {
+        None
+    } else {
+        Some(&s[..i])
+    }
+}
+
+fn slice_contains(list: &[String], val: &str) -> bool {
+    for item in list {
+        if item == val {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_label_numbers(line: &str, needle: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(needle) {
+        let pos = from + rel;
+        let left_ok = pos == 0 || !is_word_byte(line.as_bytes()[pos - 1]);
+        if left_ok {
+            let after_pos = pos + needle.len();
+            let after = line[after_pos..].trim_start();
+            let num_offset = after_pos + (line[after_pos..].len() - after.len());
+            if let Some(num) = read_number_prefix(after) {
+                let tail = &after[num.len()..];
+                if tail.is_empty() || !is_word_byte(tail.as_bytes()[0]) {
+                    out.push((num_offset + 1, num.to_string()));
+                }
+            }
+        }
+        from = pos + needle.len();
+    }
+    out
+}
+
+fn find_padding_numbers(line: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let needle = ".padding(";
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(needle) {
+        let pos = from + rel;
+        let after_pos = pos + needle.len();
+        let after = line[after_pos..].trim_start();
+        let off = after_pos + (line[after_pos..].len() - after.len());
+        if let Some(num) = read_number_prefix(after) {
+            if after[num.len()..].trim_start().starts_with(')') {
+                out.push((off + 1, num.to_string()));
+            }
+        } else if after.starts_with('.') || after.starts_with('[') {
+            if let Some(comma) = after.find(',') {
+                let arg = after[comma + 1..].trim_start();
+                let arg_off = off + comma + 1 + (after[comma + 1..].len() - arg.len());
+                if let Some(num) = read_number_prefix(arg) {
+                    if arg[num.len()..].trim_start().starts_with(')') {
+                        out.push((arg_off + 1, num.to_string()));
+                    }
+                }
+            }
+        }
+        from = after_pos;
+    }
+    out
+}
+
+fn find_opacity_numbers(line: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let needle = ".opacity(";
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(needle) {
+        let pos = from + rel;
+        let after_pos = pos + needle.len();
+        let after = line[after_pos..].trim_start();
+        let off = after_pos + (line[after_pos..].len() - after.len());
+        if let Some(num) = read_number_prefix(after) {
+            if after[num.len()..].trim_start().starts_with(')') {
+                out.push((off + 1, num.to_string()));
+            }
+        }
+        from = after_pos;
+    }
+    out
+}
+
+fn find_system_colors(line: &str) -> Vec<(usize, &'static str)> {
+    let mut out = Vec::new();
+    const NAMES: &[&str] = &["primary", "secondary", "tertiary", "quaternary"];
+    const PREFIXES: &[&str] = &[".foregroundStyle(", ".foregroundColor(", "Color"];
+    for prefix in PREFIXES {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(prefix) {
+            let pos = from + rel;
+            let after = line[pos + prefix.len()..].trim_start();
+            if let Some(after_dot) = after.strip_prefix('.') {
+                for name in NAMES {
+                    if let Some(rest) = after_dot.strip_prefix(name) {
+                        if rest.is_empty() || !is_word_byte(rest.as_bytes()[0]) {
+                            out.push((pos + 1, *name));
+                        }
+                    }
+                }
+            }
+            from = pos + prefix.len();
+        }
+    }
+    out
+}
+
+fn has_prominent(line: &str) -> bool {
+    if line.contains(".glassProminent") || line.contains(".borderedProminent") {
+        return true;
+    }
+    if let Some(pos) = line.find("role:") {
+        let after = line[pos + "role:".len()..].trim_start();
+        if let Some(rest) = after.strip_prefix(".confirm") {
+            return rest.is_empty() || !is_word_byte(rest.as_bytes()[0]);
+        }
+    }
+    false
+}
+
+fn find_raw_color_literal(line: &str) -> Option<usize> {
+    if let Some(pos) = line.find("#colorLiteral(") {
+        return Some(pos + 1);
+    }
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("Color(") {
+        let pos = from + rel;
+        let left_ok = pos == 0 || !is_word_byte(line.as_bytes()[pos - 1]);
+        if left_ok {
+            let after = line[pos + "Color(".len()..].trim_start();
+            if after.starts_with("hex:")
+                || (after.starts_with("red:")
+                    && after["red:".len()..]
+                        .trim_start()
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_digit()))
+                || (after.starts_with("white:")
+                    && after["white:".len()..]
+                        .trim_start()
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_digit()))
+            {
+                return Some(pos + 1);
+            }
+        }
+        from = pos + "Color(".len();
+    }
+    None
+}
+
+pub fn find_fixed_font_size(line: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(".system(") {
+        let pos = from + rel;
+        let after = line[pos + ".system(".len()..].trim_start();
+        if let Some(rest) = after.strip_prefix("size:") {
+            if rest.trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                return Some(pos + 1);
+            }
+        }
+        from = pos + ".system(".len();
+    }
+    None
+}
+
+pub fn check_file(config: &Config, file: &SwiftFile, diags: &mut Vec<Diagnostic>) {
+    if !config.is_category_enabled(Category::Design) {
+        return;
+    }
+    let cfg = &config.design;
+    let design_paths = config.effective_design_paths();
+    let in_design = file_matches_dir_or_glob(&file.rel_path, design_paths);
+    let in_tokens = !cfg.token_paths.is_empty()
+        && file_matches_dir_or_glob(&file.rel_path, &cfg.token_paths);
+    let in_tint_only = !cfg.tint_only_paths.is_empty()
+        && file_matches_dir_or_glob(&file.rel_path, &cfg.tint_only_paths);
+
+    if !in_design && !in_tint_only {
+        return;
+    }
+
+    let check_sys_color = !cfg.system_colors_paths.is_empty()
+        && file_matches_dir_or_glob(&file.rel_path, &cfg.system_colors_paths);
+
+    let sev_spacing = config.severity_for("design/raw-spacing", Category::Design);
+    let sev_padding = config.severity_for("design/raw-padding", Category::Design);
+    let sev_radius = config.severity_for("design/raw-radius", Category::Design);
+    let sev_tint = config.severity_for("design/raw-tint", Category::Design);
+    let sev_sys_color = config.severity_for("design/system-color", Category::Design);
+    let sev_prominent = config.severity_for("design/prominent-missing-tint", Category::Design);
+    let sev_raw_color = config.severity_for("design/raw-color-literal", Category::Design);
+    let sev_fixed_font = config.severity_for("design/fixed-font-size", Category::Design);
+
+    let masked = mask_strings_and_regexes(file);
+    let line_count = file.line_count();
+    let tint_only_mode = !in_design || in_tint_only;
+
+    let mut idx = 0;
+    while idx < line_count {
+        let code_line = slice_line_at(&masked, &file.line_starts, idx);
+        let line_no = idx + 1;
+
+        if let Some([min, max]) = cfg.tint_band {
+            if sev_tint != Severity::Off && code_line.contains(".opacity(") {
+                for (col, raw) in find_opacity_numbers(code_line) {
+                    if let Ok(val) = raw.parse::<f64>() {
+                        if val >= min
+                            && val <= max
+                            && !file
+                                .suppressions
+                                .is_suppressed(line_no, "design/raw-tint", Category::Design)
+                        {
+                            diags.push(
+                                Diagnostic::new(
+                                    file.path.clone(),
+                                    line_no,
+                                    col,
+                                    "design/raw-tint".to_string(),
+                                    Category::Design,
+                                    sev_tint,
+                                    format!(
+                                        "raw opacity {} inside tint band ({}–{}) — use {}",
+                                        raw, min, max, cfg.tint_token_hint
+                                    ),
+                                )
+                                .with_hint(format!("Replace with {}", cfg.tint_token_hint)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if tint_only_mode {
+            idx += 1;
+            continue;
+        }
+
+        if sev_padding != Severity::Off
+            && code_line.contains(".padding(")
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "design/raw-padding", Category::Design)
+        {
+            for (col, val) in find_padding_numbers(code_line) {
+                if !slice_contains(&cfg.allowed_padding, &val) {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        line_no,
+                        col,
+                        "design/raw-padding".to_string(),
+                        Category::Design,
+                        sev_padding,
+                        format!("raw padding {} — use {}", val, cfg.spacing_token_hint),
+                    ));
+                }
+            }
+        }
+
+        if sev_spacing != Severity::Off
+            && code_line.contains("spacing:")
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "design/raw-spacing", Category::Design)
+        {
+            for (col, val) in find_label_numbers(code_line, "spacing:") {
+                if !slice_contains(&cfg.allowed_spacing, &val) {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        line_no,
+                        col,
+                        "design/raw-spacing".to_string(),
+                        Category::Design,
+                        sev_spacing,
+                        format!("raw spacing {} — use {}", val, cfg.spacing_token_hint),
+                    ));
+                }
+            }
+        }
+
+        if sev_radius != Severity::Off
+            && code_line.contains("cornerRadius")
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "design/raw-radius", Category::Design)
+        {
+            let mut hits = find_label_numbers(code_line, "cornerRadius:");
+            hits.extend(find_label_numbers(code_line, "cornerRadius("));
+            for (col, val) in hits {
+                if !slice_contains(&cfg.allowed_radius, &val) {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        line_no,
+                        col,
+                        "design/raw-radius".to_string(),
+                        Category::Design,
+                        sev_radius,
+                        format!("raw cornerRadius {} — use {}", val, cfg.radius_token_hint),
+                    ));
+                }
+            }
+        }
+
+        if check_sys_color
+            && sev_sys_color != Severity::Off
+            && (code_line.contains(".foreground") || code_line.contains("Color."))
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "design/system-color", Category::Design)
+        {
+            for (col, name) in find_system_colors(code_line) {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    line_no,
+                    col,
+                    "design/system-color".to_string(),
+                    Category::Design,
+                    sev_sys_color,
+                    format!("system .{} — use {}", name, cfg.system_color_hint),
+                ));
+            }
+        }
+
+        if cfg.prominent_requires_tint
+            && sev_prominent != Severity::Off
+            && has_prominent(code_line)
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "design/prominent-missing-tint", Category::Design)
+        {
+            let start = idx.saturating_sub(cfg.prominent_window);
+            let end = (idx + cfg.prominent_window + 1).min(line_count);
+            let mut has_tint = false;
+            let mut w = start;
+            while w < end {
+                if slice_line_at(&masked, &file.line_starts, w).contains(".tint(") {
+                    has_tint = true;
+                    break;
+                }
+                w += 1;
+            }
+            if !has_tint {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    line_no,
+                    1,
+                    "design/prominent-missing-tint".to_string(),
+                    Category::Design,
+                    sev_prominent,
+                    format!(
+                        "prominent fill without .tint({}) within ±{} lines",
+                        cfg.prominent_tint_hint, cfg.prominent_window
+                    ),
+                ));
+            }
+        }
+
+        if cfg.forbid_raw_hex_colors
+            && !in_tokens
+            && sev_raw_color != Severity::Off
+            && (code_line.contains("Color(") || code_line.contains("#colorLiteral("))
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "design/raw-color-literal", Category::Design)
+        {
+            if let Some(col) = find_raw_color_literal(code_line) {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    line_no,
+                    col,
+                    "design/raw-color-literal".to_string(),
+                    Category::Design,
+                    sev_raw_color,
+                    "raw color literal outside design tokens — prefer a semantic color token"
+                        .to_string(),
+                ));
+            }
+        }
+
+        if sev_fixed_font != Severity::Off && code_line.contains(".system(") {
+            if let Some(col) = find_fixed_font_size(code_line) {
+                if !file
+                    .suppressions
+                    .is_suppressed(line_no, "design/fixed-font-size", Category::Design)
+                {
+                    diags.push(Diagnostic::new(
+                        file.path.clone(),
+                        line_no,
+                        col,
+                        "design/fixed-font-size".to_string(),
+                        Category::Design,
+                        sev_fixed_font,
+                        "fixed-size .system(size:) font is Dynamic Type unaware".to_string(),
+                    ));
+                }
+            }
+        }
+
+        idx += 1;
+    }
+}

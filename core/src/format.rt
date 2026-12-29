@@ -1,0 +1,375 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Diagnostic output formatters (`cli`, `xcode`, `json`, `github`, `summary`, `sarif`).
+
+#![dialect(Rust)]
+
+use crate::diagnostic::{Category, Diagnostic, Severity, ALL_RULES};
+use crate::json::{format_pretty_json, JsonValue};
+use std::collections::BTreeMap;
+
+pub const VALINT_VERSION: &str = "0.3.0-rattle";
+
+/// Output encoding supported by `format_diagnostics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    #[default]
+    Cli,
+    Xcode,
+    Json,
+    Github,
+    Summary,
+    Sarif,
+}
+
+impl OutputFormat {
+    /// Parses a format name or alias (case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "cli" | "text" | "pretty" => Some(OutputFormat::Cli),
+            "xcode" => Some(OutputFormat::Xcode),
+            "json" => Some(OutputFormat::Json),
+            "github" | "gha" => Some(OutputFormat::Github),
+            "summary" | "stats" => Some(OutputFormat::Summary),
+            "sarif" => Some(OutputFormat::Sarif),
+            _ => None,
+        }
+    }
+}
+
+fn sarif_level(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "note",
+        Severity::Off => "none",
+    }
+}
+
+fn display_path(path: &str, root: &str) -> String {
+    let norm_path = path.replace('\\', "/");
+    let norm_root = root.replace('\\', "/");
+    let norm_root = norm_root.trim_end_matches('/');
+    if !norm_root.is_empty() && norm_root != "." {
+        if let Some(rest) = norm_path.strip_prefix(norm_root) {
+            if let Some(stripped) = rest.strip_prefix('/') {
+                return stripped.to_string();
+            }
+        }
+    }
+    if let Some(stripped) = norm_path.strip_prefix("./") {
+        stripped.to_string()
+    } else {
+        norm_path
+    }
+}
+
+fn diagnostic_to_json(d: &Diagnostic) -> JsonValue {
+    let mut fields = vec![
+        ("path".to_string(), JsonValue::String(d.path.clone())),
+        ("line".to_string(), JsonValue::Number(d.line.to_string())),
+        ("col".to_string(), JsonValue::Number(d.col.to_string())),
+        ("rule".to_string(), JsonValue::String(d.rule.clone())),
+        (
+            "category".to_string(),
+            JsonValue::String(d.category.as_str().to_string()),
+        ),
+        (
+            "severity".to_string(),
+            JsonValue::String(d.severity.as_str().to_string()),
+        ),
+        ("message".to_string(), JsonValue::String(d.message.clone())),
+    ];
+    if let Some(ref hint) = d.hint {
+        fields.push(("hint".to_string(), JsonValue::String(hint.clone())));
+    }
+    JsonValue::Object(fields)
+}
+
+/// Formats a slice of diagnostics using the selected `OutputFormat`.
+pub fn format_diagnostics(
+    diagnostics: &[Diagnostic],
+    format: OutputFormat,
+    root: &str,
+    files_scanned: usize,
+    elapsed_ms: u64,
+    use_color: bool,
+) -> String {
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut info = 0usize;
+    for d in diagnostics {
+        match d.severity {
+            Severity::Error => errors += 1,
+            Severity::Warning => warnings += 1,
+            Severity::Info => info += 1,
+            Severity::Off => {}
+        }
+    }
+
+    match format {
+        OutputFormat::Cli => {
+            let mut out = String::new();
+            for d in diagnostics {
+                let tag = match (use_color, d.severity) {
+                    (true, Severity::Error) => "\x1b[1;31mFAIL\x1b[0m",
+                    (true, Severity::Warning) => "\x1b[1;33mWARN\x1b[0m",
+                    (true, Severity::Info) => "\x1b[1;36mINFO\x1b[0m",
+                    _ => d.severity.cli_tag(),
+                };
+                let p = display_path(&d.path, root);
+                if use_color {
+                    out.push_str(&format!(
+                        "{} {}:{}:{} \x1b[2m[{}]\x1b[0m {}\n",
+                        tag, p, d.line, d.col, d.rule, d.message
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{} {}:{}:{} [{}] {}\n",
+                        tag, p, d.line, d.col, d.rule, d.message
+                    ));
+                }
+                if let Some(ref hint) = d.hint {
+                    if !hint.trim().is_empty() {
+                        if use_color {
+                            out.push_str(&format!(
+                                "  \x1b[2;36mhint:\x1b[0m \x1b[2m{}\x1b[0m\n",
+                                hint
+                            ));
+                        } else {
+                            out.push_str(&format!("  hint: {}\n", hint));
+                        }
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "valint: {} errors, {} warnings, {} info ({} files in {}ms)\n",
+                errors, warnings, info, files_scanned, elapsed_ms
+            ));
+            out
+        }
+        OutputFormat::Xcode => {
+            let mut out = String::new();
+            for d in diagnostics {
+                let level = match d.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Info => "note",
+                    Severity::Off => continue,
+                };
+                out.push_str(&format!(
+                    "{}:{}: {}: [valint] {}: {}\n",
+                    d.path, d.line, level, d.rule, d.message
+                ));
+            }
+            out
+        }
+        OutputFormat::Json => {
+            let items: Vec<JsonValue> = diagnostics.iter().map(diagnostic_to_json).collect();
+            let report = JsonValue::Object(vec![
+                (
+                    "files_scanned".to_string(),
+                    JsonValue::Number(files_scanned.to_string()),
+                ),
+                (
+                    "elapsed_ms".to_string(),
+                    JsonValue::Number(elapsed_ms.to_string()),
+                ),
+                ("errors".to_string(), JsonValue::Number(errors.to_string())),
+                (
+                    "warnings".to_string(),
+                    JsonValue::Number(warnings.to_string()),
+                ),
+                ("info".to_string(), JsonValue::Number(info.to_string())),
+                ("diagnostics".to_string(), JsonValue::Array(items)),
+            ]);
+            format_pretty_json(&report)
+        }
+        OutputFormat::Github => {
+            let mut out = String::new();
+            for d in diagnostics {
+                let level = match d.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Info => "notice",
+                    Severity::Off => continue,
+                };
+                let p = display_path(&d.path, root);
+                out.push_str(&format!(
+                    "::{} file={},line={},col={},title={}::{}\n",
+                    level, p, d.line, d.col, d.rule, d.message
+                ));
+            }
+            out
+        }
+        OutputFormat::Summary => {
+            let mut by_cat: BTreeMap<Category, (usize, usize, usize)> = BTreeMap::new();
+            let mut by_rule: BTreeMap<&str, (Severity, usize)> = BTreeMap::new();
+            for d in diagnostics {
+                let entry = by_cat.entry(d.category).or_insert((0, 0, 0));
+                match d.severity {
+                    Severity::Error => entry.0 += 1,
+                    Severity::Warning => entry.1 += 1,
+                    Severity::Info => entry.2 += 1,
+                    Severity::Off => {}
+                }
+                let r = by_rule.entry(d.rule.as_str()).or_insert((d.severity, 0));
+                r.1 += 1;
+            }
+            let mut out = String::new();
+            out.push_str(&format!(
+                "valint summary: {} errors, {} warnings, {} info ({} files in {}ms)\n",
+                errors, warnings, info, files_scanned, elapsed_ms
+            ));
+            if !by_cat.is_empty() {
+                out.push_str("\nBy category:\n");
+                for (cat, (e, w, i)) in &by_cat {
+                    out.push_str(&format!(
+                        "  {:<10} {:>4} errors  {:>4} warnings  {:>4} info\n",
+                        cat.as_str(),
+                        e,
+                        w,
+                        i
+                    ));
+                }
+                out.push_str("\nBy rule:\n");
+                for (rule, (sev, count)) in &by_rule {
+                    out.push_str(&format!("  {:<38} {:<7} {}\n", rule, sev.as_str(), count));
+                }
+            }
+            out
+        }
+        OutputFormat::Sarif => {
+            let mut rules = Vec::with_capacity(ALL_RULES.len());
+            for r in ALL_RULES {
+                let mut cfg_fields = vec![(
+                    "level".to_string(),
+                    JsonValue::String(sarif_level(r.default_severity).to_string()),
+                )];
+                if r.default_severity == Severity::Off {
+                    cfg_fields.push(("enabled".to_string(), JsonValue::Bool(false)));
+                }
+                rules.push(JsonValue::Object(vec![
+                    ("id".to_string(), JsonValue::String(r.id.to_string())),
+                    (
+                        "shortDescription".to_string(),
+                        JsonValue::Object(vec![(
+                            "text".to_string(),
+                            JsonValue::String(r.description.to_string()),
+                        )]),
+                    ),
+                    ("defaultConfiguration".to_string(), JsonValue::Object(cfg_fields)),
+                    (
+                        "properties".to_string(),
+                        JsonValue::Object(vec![(
+                            "category".to_string(),
+                            JsonValue::String(r.category.as_str().to_string()),
+                        )]),
+                    ),
+                ]));
+            }
+
+            let mut results = Vec::new();
+            for d in diagnostics {
+                if d.severity == Severity::Off {
+                    continue;
+                }
+                let start_line = if d.line >= 1 { d.line } else { 1 };
+                let start_col = if d.col >= 1 { d.col } else { 1 };
+                let mut obj = vec![
+                    ("ruleId".to_string(), JsonValue::String(d.rule.clone())),
+                    (
+                        "level".to_string(),
+                        JsonValue::String(sarif_level(d.severity).to_string()),
+                    ),
+                    (
+                        "message".to_string(),
+                        JsonValue::Object(vec![(
+                            "text".to_string(),
+                            JsonValue::String(d.message.clone()),
+                        )]),
+                    ),
+                    (
+                        "locations".to_string(),
+                        JsonValue::Array(vec![JsonValue::Object(vec![(
+                            "physicalLocation".to_string(),
+                            JsonValue::Object(vec![
+                                (
+                                    "artifactLocation".to_string(),
+                                    JsonValue::Object(vec![(
+                                        "uri".to_string(),
+                                        JsonValue::String(display_path(&d.path, root)),
+                                    )]),
+                                ),
+                                (
+                                    "region".to_string(),
+                                    JsonValue::Object(vec![
+                                        (
+                                            "startLine".to_string(),
+                                            JsonValue::Number(start_line.to_string()),
+                                        ),
+                                        (
+                                            "startColumn".to_string(),
+                                            JsonValue::Number(start_col.to_string()),
+                                        ),
+                                    ]),
+                                ),
+                            ]),
+                        )])]),
+                    ),
+                ];
+                if let Some(ref hint) = d.hint {
+                    if !hint.trim().is_empty() {
+                        obj.push((
+                            "properties".to_string(),
+                            JsonValue::Object(vec![(
+                                "hint".to_string(),
+                                JsonValue::String(hint.clone()),
+                            )]),
+                        ));
+                    }
+                }
+                results.push(JsonValue::Object(obj));
+            }
+
+            let sarif = JsonValue::Object(vec![
+                (
+                    "$schema".to_string(),
+                    JsonValue::String(
+                        "https://json.schemastore.org/sarif-2.1.0.json".to_string(),
+                    ),
+                ),
+                ("version".to_string(), JsonValue::String("2.1.0".to_string())),
+                (
+                    "runs".to_string(),
+                    JsonValue::Array(vec![JsonValue::Object(vec![
+                        (
+                            "tool".to_string(),
+                            JsonValue::Object(vec![(
+                                "driver".to_string(),
+                                JsonValue::Object(vec![
+                                    ("name".to_string(), JsonValue::String("valint".to_string())),
+                                    (
+                                        "version".to_string(),
+                                        JsonValue::String(VALINT_VERSION.to_string()),
+                                    ),
+                                    (
+                                        "informationUri".to_string(),
+                                        JsonValue::String(
+                                            "https://github.com/ruivalente99/valint".to_string(),
+                                        ),
+                                    ),
+                                    ("rules".to_string(), JsonValue::Array(rules)),
+                                ]),
+                            )]),
+                        ),
+                        ("results".to_string(), JsonValue::Array(results)),
+                    ])]),
+                ),
+            ]);
+            format_pretty_json(&sarif)
+        }
+    }
+}

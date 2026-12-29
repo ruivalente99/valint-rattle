@@ -1,0 +1,15 @@
+-- Copyright 2026 Rui Valente
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use Bool, List, [], leb, length, true, ℕ, ⊤, ◌&&◌, ◌≡◌, ◌∷◌
+from Rattle.valint_core.crate.types use Token
+
+-- A token span is valid when `start ≤ end ≤ src_len`.
+abbrev pub valid_span : ℕ → Token → Bool
+valid_span src_len tok = leb tok.start tok.end && leb tok.end src_len
+
+-- Every token emitted by `lex_swift` stays inside the source buffer bounds.
+abbrev pub all_valid_spans : List ℕ → List Token → Type 0
+all_valid_spans src [] = ⊤
+all_valid_spans src (tok ∷ rest) =
+  (valid_span (length src) tok ≡ true) × all_valid_spans src rest

@@ -1,0 +1,14 @@
+-- Copyright 2026 Rui Valente
+-- SPDX-License-Identifier: MIT
+
+-- Proof entry point for `valint_core`.
+-- On x86-64 Linux with the Rattle toolchain built:
+--   bazel run //core:valint_core.dev
+--   bazel build //core:valint_core
+-- Inspect any open goals printed by `.dev` and discharge them here or in
+-- dedicated lemma modules under `core/proofs/`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub default_tactic = grind;

@@ -1,0 +1,150 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Magic number checker (zero-regex token-based implementation).
+
+#![dialect(Rust)]
+
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lexer::{SwiftFile, TokenKind};
+
+fn is_allowed(allowed: &[String], val: &str) -> bool {
+    for a in allowed {
+        if a == val {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_const_decl(line: &str) -> bool {
+    let mut s = line.trim_start();
+    const MODS: &[&str] = &[
+        "public", "private", "internal", "fileprivate", "static", "nonisolated(unsafe)",
+    ];
+    loop {
+        let mut matched_mod = false;
+        for m in MODS {
+            if let Some(rest) = s.strip_prefix(m) {
+                if rest.starts_with(' ') || rest.starts_with('\t') {
+                    s = rest.trim_start();
+                    matched_mod = true;
+                    break;
+                }
+            }
+        }
+        if !matched_mod {
+            break;
+        }
+    }
+    let after_kw = if let Some(r) = s.strip_prefix("let ") {
+        r
+    } else if let Some(r) = s.strip_prefix("var ") {
+        r
+    } else {
+        return false;
+    };
+    let Some(eq) = after_kw.find('=') else {
+        return false;
+    };
+    let rhs = after_kw[eq + 1..].trim_start();
+    let rhs = rhs.strip_prefix('-').unwrap_or(rhs);
+    rhs.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+}
+
+fn is_design_call(line: &str) -> bool {
+    line.contains("spacing:")
+        || line.contains("spacing(")
+        || line.contains("cornerRadius:")
+        || line.contains("cornerRadius(")
+        || line.contains(".padding(")
+        || line.contains(".opacity(")
+}
+
+pub fn check_file(config: &Config, file: &SwiftFile, diags: &mut Vec<Diagnostic>) {
+    if !config.is_category_enabled(Category::Numbers) {
+        return;
+    }
+    let sev = config.severity_for("numbers/magic-number", Category::Numbers);
+    if sev == Severity::Off {
+        return;
+    }
+    let cfg = &config.numbers;
+    let paths = config.effective_numbers_paths();
+    if !file_matches_dir_or_glob(&file.rel_path, paths) {
+        return;
+    }
+    if !cfg.exclude_paths.is_empty() && file_matches_dir_or_glob(&file.rel_path, &cfg.exclude_paths)
+    {
+        return;
+    }
+
+    let toks = &file.tokens;
+    let sig = &file.sig_tokens;
+    let src = &file.content;
+
+    for (pos, &ti) in sig.iter().enumerate() {
+        let tok = &toks[ti];
+        if tok.kind != TokenKind::Number {
+            continue;
+        }
+        let tok_text = tok.text(src);
+        let normalized = if tok_text.contains('_') {
+            tok_text.replace('_', "")
+        } else {
+            tok_text.to_string()
+        };
+        if is_allowed(&cfg.allowed, &normalized) {
+            continue;
+        }
+        if pos > 0 && toks[sig[pos - 1]].text(src) == "-" {
+            let neg = format!("-{}", normalized);
+            if is_allowed(&cfg.allowed, &neg) {
+                continue;
+            }
+        }
+        if file
+            .suppressions
+            .is_suppressed(tok.line, "numbers/magic-number", Category::Numbers)
+        {
+            continue;
+        }
+        if cfg.ignore_array_subscripts
+            && pos > 0
+            && pos + 1 < sig.len()
+            && toks[sig[pos - 1]].text(src) == "["
+            && toks[sig[pos + 1]].text(src) == "]"
+        {
+            continue;
+        }
+
+        let line_text = file.code_line(tok.line.saturating_sub(1));
+        if line_text.contains("@available")
+            || line_text.contains("#available")
+            || line_text.contains("#Preview")
+        {
+            continue;
+        }
+        if cfg.ignore_constants && is_const_decl(line_text) {
+            continue;
+        }
+        if cfg.ignore_enum_cases && line_text.trim_start().starts_with("case ") {
+            continue;
+        }
+        if cfg.ignore_design_calls && is_design_call(line_text) {
+            continue;
+        }
+
+        diags.push(Diagnostic::new(
+            file.path.clone(),
+            tok.line,
+            tok.col,
+            "numbers/magic-number".to_string(),
+            Category::Numbers,
+            sev,
+            format!("magic number `{}` — extract a named constant", tok_text),
+        ));
+    }
+}

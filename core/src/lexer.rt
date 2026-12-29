@@ -1,0 +1,747 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Single-pass Swift lexer handling comments (including nested `/* /* */ */`),
+//! raw strings (`#"..."#`), multiline strings (`"""..."""`), nested string
+//! interpolations (`\(...)`), regex literals (`/.../`), numeric literals, and
+//! backtick-escaped identifiers.
+
+#![dialect(Rust)]
+
+use crate::suppressions::Suppressions;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Ident,
+    Number,
+    StringSegment,
+    StringInterpStart,
+    StringInterpEnd,
+    LineComment,
+    BlockComment,
+    RegexLiteral,
+    Punct,
+    Newline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub line: usize, // 1-indexed
+    pub col: usize,  // 1-indexed
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Token {
+    #[inline]
+    pub fn text<'a>(&self, src: &'a str) -> &'a str {
+        &src[self.start..self.end]
+    }
+
+    #[inline]
+    pub fn is_valid_span(&self, src_len: usize) -> bool {
+        self.start <= self.end && self.end <= src_len
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SwiftFile {
+    pub path: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub content: String,
+    pub code: String,
+    pub line_starts: Vec<usize>,
+    pub tokens: Vec<Token>,
+    pub sig_tokens: Vec<usize>,
+    pub suppressions: Suppressions,
+}
+
+#[inline]
+pub fn slice_line_at<'a>(buf: &'a str, line_starts: &[usize], idx: usize) -> &'a str {
+    let start = line_starts[idx];
+    let end = if idx + 1 < line_starts.len() {
+        line_starts[idx + 1]
+    } else {
+        buf.len()
+    };
+    let s = &buf[start..end];
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_suffix('\r').unwrap_or(s)
+}
+
+fn extract_file_name(path: &str) -> String {
+    match path.rsplit('/').next() {
+        Some(name) => name.to_string(),
+        None => path.to_string(),
+    }
+}
+
+impl SwiftFile {
+    pub fn from_source(
+        path: String,
+        rel_path: String,
+        content: String,
+        ignore_aliases: &[String],
+        forbidden_ignores: &[String],
+    ) -> Self {
+        let file_name = extract_file_name(&path);
+        let tokens = lex_swift(&content);
+        let line_starts = build_line_starts(&content);
+        let code = build_code(&content, &tokens);
+        let mut sig_tokens = Vec::new();
+        for (i, t) in tokens.iter().enumerate() {
+            if !matches!(
+                t.kind,
+                TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Newline
+            ) {
+                sig_tokens.push(i);
+            }
+        }
+        let suppressions =
+            Suppressions::from_tokens(&content, &tokens, ignore_aliases, forbidden_ignores);
+        Self {
+            path,
+            rel_path,
+            file_name,
+            content,
+            code,
+            line_starts,
+            tokens,
+            sig_tokens,
+            suppressions,
+        }
+    }
+
+    #[inline]
+    pub fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    #[inline]
+    pub fn line(&self, idx: usize) -> &str {
+        if idx < self.line_starts.len() {
+            slice_line_at(&self.content, &self.line_starts, idx)
+        } else {
+            ""
+        }
+    }
+
+    #[inline]
+    pub fn code_line(&self, idx: usize) -> &str {
+        if idx < self.line_starts.len() {
+            slice_line_at(&self.code, &self.line_starts, idx)
+        } else {
+            ""
+        }
+    }
+
+    #[inline]
+    pub fn token_text(&self, tok: &Token) -> &str {
+        tok.text(&self.content)
+    }
+}
+
+pub fn build_line_starts(src: &str) -> Vec<usize> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let bytes = src.as_bytes();
+    let mut starts = Vec::with_capacity(bytes.len() / 32 + 1);
+    starts.push(0);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' && i + 1 < bytes.len() {
+            starts.push(i + 1);
+        }
+        i += 1;
+    }
+    starts
+}
+
+pub fn build_code(src: &str, tokens: &[Token]) -> String {
+    let mut masked = src.as_bytes().to_vec();
+    for tok in tokens {
+        if matches!(tok.kind, TokenKind::LineComment | TokenKind::BlockComment) {
+            let mut k = tok.start;
+            let limit = if tok.end < masked.len() {
+                tok.end
+            } else {
+                masked.len()
+            };
+            while k < limit {
+                if masked[k] != b'\n' && masked[k] != b'\r' {
+                    masked[k] = b' ';
+                }
+                k += 1;
+            }
+        }
+    }
+    String::from_utf8(masked).expect("ASCII space masking preserves valid UTF-8")
+}
+
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+#[inline]
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_regex_start(src: &[u8], i: usize) -> bool {
+    if i + 1 >= src.len() {
+        return false;
+    }
+    let nxt = src[i + 1];
+    if matches!(nxt, b'/' | b'*' | b'\n' | b'\r' | b' ' | b'\t') {
+        return false;
+    }
+    let mut j = i;
+    while j > 0 && matches!(src[j - 1], b' ' | b'\t') {
+        j -= 1;
+    }
+    if j == 0 {
+        return true;
+    }
+    let prev = src[j - 1];
+    if matches!(
+        prev,
+        b'(' | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'='
+            | b'!'
+            | b'?'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'<'
+            | b'>'
+            | b'\n'
+    ) {
+        return true;
+    }
+    let mut k = j;
+    while k > 0 && is_ident_cont(src[k - 1]) {
+        k -= 1;
+    }
+    if k == j {
+        return false;
+    }
+    matches!(
+        &src[k..j],
+        b"return"
+            | b"throw"
+            | b"try"
+            | b"await"
+            | b"case"
+            | b"in"
+            | b"where"
+            | b"if"
+            | b"while"
+            | b"guard"
+            | b"let"
+            | b"var"
+            | b"else"
+            | b"do"
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InterpFrame {
+    paren_depth: usize,
+    hashes: usize,
+    multiline: bool,
+}
+
+fn utf8_char_len(src: &str, pos: usize) -> usize {
+    if pos >= src.len() {
+        return 1;
+    }
+    let b = src.as_bytes()[pos];
+    if b < 0x80 {
+        1
+    } else if let Some(ch) = src[pos..].chars().next() {
+        ch.len_utf8()
+    } else {
+        1
+    }
+}
+
+fn scan_string_body(
+    src: &str,
+    bytes: &[u8],
+    i: &mut usize,
+    line: &mut usize,
+    col: &mut usize,
+    tokens: &mut Vec<Token>,
+    interp_stack: &mut Vec<InterpFrame>,
+    hashes: usize,
+    multiline: bool,
+) {
+    let n = bytes.len();
+    let start = *i;
+    let start_line = *line;
+    let start_col = *col;
+    let close_quotes: &[u8] = if multiline { b"\"\"\"" } else { b"\"" };
+
+    while *i < n {
+        let b = bytes[*i];
+        if b == b'\\' {
+            let mut h = 0usize;
+            while *i + 1 + h < n && bytes[*i + 1 + h] == b'#' {
+                h += 1;
+            }
+            if h == hashes && *i + 1 + h < n && bytes[*i + 1 + h] == b'(' {
+                tokens.push(Token {
+                    kind: TokenKind::StringSegment,
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: *i,
+                });
+                let interp_start = *i;
+                let interp_line = *line;
+                let interp_col = *col;
+                let step = 2 + h;
+                *i += step;
+                *col += step;
+                tokens.push(Token {
+                    kind: TokenKind::StringInterpStart,
+                    line: interp_line,
+                    col: interp_col,
+                    start: interp_start,
+                    end: *i,
+                });
+                interp_stack.push(InterpFrame {
+                    paren_depth: 1,
+                    hashes,
+                    multiline,
+                });
+                return;
+            }
+            if h == hashes && *i + 1 + h < n {
+                let next_pos = *i + 1 + h;
+                let next = bytes[next_pos];
+                if next == b'\n' {
+                    *i = next_pos + 1;
+                    *line += 1;
+                    *col = 1;
+                } else {
+                    let ch_len = utf8_char_len(src, next_pos);
+                    *i = next_pos + ch_len;
+                    *col += 2 + h;
+                }
+                continue;
+            }
+            *i += 1;
+            *col += 1;
+            continue;
+        }
+
+        if b == b'"' && bytes[*i..].starts_with(close_quotes) {
+            let after = *i + close_quotes.len();
+            let mut ok = true;
+            let mut off = 0usize;
+            while off < hashes {
+                if after + off >= n || bytes[after + off] != b'#' {
+                    ok = false;
+                    break;
+                }
+                off += 1;
+            }
+            if ok {
+                tokens.push(Token {
+                    kind: TokenKind::StringSegment,
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: *i,
+                });
+                let step = close_quotes.len() + hashes;
+                *i += step;
+                *col += step;
+                return;
+            }
+        }
+
+        if b == b'\n' {
+            *i += 1;
+            *line += 1;
+            *col = 1;
+        } else {
+            let ch_len = utf8_char_len(src, *i);
+            *i += ch_len;
+            *col += 1;
+        }
+    }
+
+    tokens.push(Token {
+        kind: TokenKind::StringSegment,
+        line: start_line,
+        col: start_col,
+        start,
+        end: *i,
+    });
+}
+
+/// Tokenizes Swift source text in a single pass.
+///
+/// Every returned `Token` satisfies `start <= end && end <= src.len()` and
+/// 1-based `line >= 1`, `col >= 1` (see `core/specs/Lexer.antt`).
+pub fn lex_swift(src: &str) -> Vec<Token>
+    ensures { specs.Lexer.all_valid_spans src.as_bytes_now result }
+{
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut tokens = Vec::with_capacity(n / 8 + 16);
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut interp_stack: Vec<InterpFrame> = Vec::new();
+
+    while i < n {
+        let b = bytes[i];
+
+        if let Some(frame) = interp_stack.last_mut() {
+            if b == b'(' {
+                frame.paren_depth += 1;
+                tokens.push(Token {
+                    kind: TokenKind::Punct,
+                    line,
+                    col,
+                    start: i,
+                    end: i + 1,
+                });
+                i += 1;
+                col += 1;
+                continue;
+            }
+            if b == b')' {
+                if frame.paren_depth == 1 {
+                    let closed = interp_stack.pop().unwrap();
+                    tokens.push(Token {
+                        kind: TokenKind::StringInterpEnd,
+                        line,
+                        col,
+                        start: i,
+                        end: i + 1,
+                    });
+                    i += 1;
+                    col += 1;
+                    scan_string_body(
+                        src,
+                        bytes,
+                        &mut i,
+                        &mut line,
+                        &mut col,
+                        &mut tokens,
+                        &mut interp_stack,
+                        closed.hashes,
+                        closed.multiline,
+                    );
+                    continue;
+                }
+                frame.paren_depth -= 1;
+                tokens.push(Token {
+                    kind: TokenKind::Punct,
+                    line,
+                    col,
+                    start: i,
+                    end: i + 1,
+                });
+                i += 1;
+                col += 1;
+                continue;
+            }
+        }
+
+        if b == b'\n' {
+            tokens.push(Token {
+                kind: TokenKind::Newline,
+                line,
+                col,
+                start: i,
+                end: i + 1,
+            });
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+            col += 1;
+            continue;
+        }
+
+        // Raw string #"..."# or #"""..."""#
+        if b == b'#' {
+            let mut j = i;
+            while j < n && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                let hashes = j - i;
+                let multiline = bytes[j..].starts_with(b"\"\"\"");
+                let delim_len = if multiline { 3 } else { 1 };
+                i = j + delim_len;
+                col += hashes + delim_len;
+                scan_string_body(
+                    src,
+                    bytes,
+                    &mut i,
+                    &mut line,
+                    &mut col,
+                    &mut tokens,
+                    &mut interp_stack,
+                    hashes,
+                    multiline,
+                );
+                continue;
+            }
+        }
+
+        // String literal "..." or """..."""
+        if b == b'"' {
+            let multiline = bytes[i..].starts_with(b"\"\"\"");
+            let delim_len = if multiline { 3 } else { 1 };
+            i += delim_len;
+            col += delim_len;
+            scan_string_body(
+                src,
+                bytes,
+                &mut i,
+                &mut line,
+                &mut col,
+                &mut tokens,
+                &mut interp_stack,
+                0,
+                multiline,
+            );
+            continue;
+        }
+
+        // Line comment //
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let start = i;
+            let start_line = line;
+            let start_col = col;
+            i += 2;
+            col += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += utf8_char_len(src, i);
+                col += 1;
+            }
+            tokens.push(Token {
+                kind: TokenKind::LineComment,
+                line: start_line,
+                col: start_col,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // Nested block comment /* /* */ */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            let start_line = line;
+            let start_col = col;
+            let mut depth = 1usize;
+            i += 2;
+            col += 2;
+            while i < n && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                    col += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    col += 2;
+                } else if bytes[i] == b'\n' {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                } else {
+                    i += utf8_char_len(src, i);
+                    col += 1;
+                }
+            }
+            tokens.push(Token {
+                kind: TokenKind::BlockComment,
+                line: start_line,
+                col: start_col,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // Regex literal /.../
+        if b == b'/' && is_regex_start(bytes, i) {
+            let start = i;
+            let start_line = line;
+            let start_col = col;
+            let mut j = i + 1;
+            let mut in_class = false;
+            let mut found = false;
+            while j < n && bytes[j] != b'\n' {
+                if bytes[j] == b'\\' {
+                    j += 1;
+                    if j < n && bytes[j] != b'\n' {
+                        j += utf8_char_len(src, j);
+                    }
+                    continue;
+                }
+                if bytes[j] == b'[' {
+                    in_class = true;
+                } else if bytes[j] == b']' {
+                    in_class = false;
+                } else if bytes[j] == b'/' && !in_class {
+                    j += 1;
+                    found = true;
+                    break;
+                }
+                j += utf8_char_len(src, j);
+            }
+            if found {
+                let chars = src[start..j].chars().count();
+                tokens.push(Token {
+                    kind: TokenKind::RegexLiteral,
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: j,
+                });
+                i = j;
+                col += chars;
+                continue;
+            }
+        }
+
+        // Numeric literal
+        if b.is_ascii_digit() {
+            let start = i;
+            let start_line = line;
+            let start_col = col;
+            if b == b'0'
+                && i + 1 < n
+                && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+            {
+                i += 2;
+                col += 2;
+                while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                    col += 1;
+                }
+            } else {
+                while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                    col += 1;
+                }
+                if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                    while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                        col += 1;
+                    }
+                }
+                if i < n && matches!(bytes[i], b'e' | b'E') {
+                    let mut j = i + 1;
+                    if j < n && matches!(bytes[j], b'+' | b'-') {
+                        j += 1;
+                    }
+                    if j < n && bytes[j].is_ascii_digit() {
+                        col += j - i;
+                        i = j;
+                        while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                            col += 1;
+                        }
+                    }
+                }
+            }
+            tokens.push(Token {
+                kind: TokenKind::Number,
+                line: start_line,
+                col: start_col,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // Backtick-escaped identifier `default`
+        if b == b'`' {
+            let start = i;
+            let start_line = line;
+            let start_col = col;
+            let mut j = i + 1;
+            while j < n && bytes[j] != b'`' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'`' {
+                j += 1;
+                let chars = src[start..j].chars().count();
+                tokens.push(Token {
+                    kind: TokenKind::Ident,
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: j,
+                });
+                i = j;
+                col += chars;
+                continue;
+            }
+        }
+
+        // Identifier
+        if is_ident_start(b) {
+            let start = i;
+            let start_line = line;
+            let start_col = col;
+            i += 1;
+            col += 1;
+            while i < n && is_ident_cont(bytes[i]) {
+                i += 1;
+                col += 1;
+            }
+            tokens.push(Token {
+                kind: TokenKind::Ident,
+                line: start_line,
+                col: start_col,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // Punctuation / operator (single UTF-8 char)
+        let ch_len = utf8_char_len(src, i);
+        tokens.push(Token {
+            kind: TokenKind::Punct,
+            line,
+            col,
+            start: i,
+            end: i + ch_len,
+        });
+        i += ch_len;
+        col += 1;
+    }
+
+    tokens
+}

@@ -1,0 +1,385 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Logging hygiene checker (4 rules, token-accurate interpolation inspection).
+
+#![dialect(Rust)]
+
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lang::matches_expected_language;
+use crate::lexer::{SwiftFile, Token, TokenKind};
+
+struct ParsedStringLiteral {
+    start_line: usize,
+    start_col: usize,
+    start_tok_idx: usize,
+    static_text: String,
+    preview_start: usize,
+    preview_end: usize,
+    interps: Vec<(usize, usize)>,
+}
+
+fn extract_top_level_strings(file: &SwiftFile) -> Vec<ParsedStringLiteral> {
+    let toks = &file.tokens;
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < toks.len() {
+        if toks[i].kind != TokenKind::StringSegment {
+            i += 1;
+            continue;
+        }
+
+        let start_tok_idx = i;
+        let start_line = toks[i].line;
+        let start_col = toks[i].col;
+        let preview_start = toks[i].start;
+        let mut preview_end = toks[i].end;
+        let mut static_text = file.token_text(&toks[i]).to_string();
+        let mut interps = Vec::new();
+
+        let mut j = i + 1;
+        let mut depth = 0usize;
+        let mut current_interp_start = 0usize;
+
+        while j < toks.len() {
+            let t = &toks[j];
+            if depth == 0 {
+                if t.kind == TokenKind::StringInterpStart {
+                    depth = 1;
+                    current_interp_start = j + 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            } else {
+                match t.kind {
+                    TokenKind::StringInterpStart => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    TokenKind::StringInterpEnd => {
+                        depth -= 1;
+                        if depth == 0 {
+                            interps.push((current_interp_start, j));
+                            preview_end = t.end;
+                            j += 1;
+                            if j < toks.len() && toks[j].kind == TokenKind::StringSegment {
+                                static_text.push_str(file.token_text(&toks[j]));
+                                preview_end = toks[j].end;
+                                j += 1;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    _ => j += 1,
+                }
+            }
+        }
+
+        out.push(ParsedStringLiteral {
+            start_line,
+            start_col,
+            start_tok_idx,
+            static_text,
+            preview_start,
+            preview_end,
+            interps,
+        });
+        i = j;
+    }
+
+    out
+}
+
+fn line_matches_logger(line: &str, patterns: &[String]) -> bool {
+    for pat in patterns {
+        let clean = pat
+            .replace("\\b", "")
+            .replace("\\(", "(")
+            .replace("\\)", ")");
+        if !clean.is_empty() && line.contains(clean.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn enclosing_logger_line(
+    file: &SwiftFile,
+    lit: &ParsedStringLiteral,
+    logger_lines: &[bool],
+) -> Option<usize> {
+    let line_idx = lit.start_line.saturating_sub(1);
+    if line_idx < logger_lines.len() && logger_lines[line_idx] {
+        return Some(lit.start_line);
+    }
+
+    let toks = &file.tokens;
+    let mut paren_depth = 0usize;
+    let mut k = lit.start_tok_idx;
+    while k > 0 {
+        k -= 1;
+        let t = &toks[k];
+        if t.kind == TokenKind::Punct {
+            match file.token_text(t) {
+                ")" => paren_depth += 1,
+                "(" => {
+                    if paren_depth == 0 {
+                        let open_idx = t.line.saturating_sub(1);
+                        if open_idx < logger_lines.len() && logger_lines[open_idx] {
+                            return Some(t.line);
+                        }
+                        return None;
+                    }
+                    paren_depth -= 1;
+                }
+                "{" | "}" | ";" => return None,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn tokens_contain_dot_private(file: &SwiftFile, toks: &[Token]) -> bool {
+    let mut saw_dot = false;
+    for t in toks {
+        match t.kind {
+            TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Newline => continue,
+            TokenKind::Punct if file.token_text(t) == "." => saw_dot = true,
+            TokenKind::Ident if saw_dot && file.token_text(t) == "private" => return true,
+            _ => saw_dot = false,
+        }
+    }
+    false
+}
+
+fn call_line_has_outer_private(file: &SwiftFile, line_no: usize) -> bool {
+    let mut interp_depth = 0usize;
+    let mut saw_dot = false;
+    for t in &file.tokens {
+        match t.kind {
+            TokenKind::StringInterpStart => {
+                interp_depth += 1;
+                saw_dot = false;
+                continue;
+            }
+            TokenKind::StringInterpEnd => {
+                interp_depth = interp_depth.saturating_sub(1);
+                saw_dot = false;
+                continue;
+            }
+            _ => {}
+        }
+        if t.line < line_no {
+            continue;
+        }
+        if t.line > line_no {
+            break;
+        }
+        if interp_depth > 0 {
+            continue;
+        }
+        match t.kind {
+            TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Newline => continue,
+            TokenKind::Punct if file.token_text(t) == "." => saw_dot = true,
+            TokenKind::Ident if saw_dot && file.token_text(t) == "private" => return true,
+            _ => saw_dot = false,
+        }
+    }
+    false
+}
+
+pub fn check_file(config: &Config, file: &SwiftFile, diags: &mut Vec<Diagnostic>) {
+    if !config.is_category_enabled(Category::Logs) {
+        return;
+    }
+    let cfg = &config.logs;
+    if !file_matches_dir_or_glob(&file.rel_path, config.effective_logs_paths()) {
+        return;
+    }
+
+    let sev_raw_print = config.severity_for("logs/raw-print", Category::Logs);
+    let sev_lang = config.severity_for("logs/non-english", Category::Logs);
+    let sev_sensitive = config.severity_for("logs/sensitive-interpolation", Category::Logs);
+    let sev_empty = config.severity_for("logs/empty-message", Category::Logs);
+
+    // Token-accurate raw print / debugPrint / NSLog / dump check
+    if cfg.forbid_raw_print && sev_raw_print != Severity::Off {
+        let toks = &file.tokens;
+        let sig = &file.sig_tokens;
+        for (pos, &ti) in sig.iter().enumerate() {
+            let tok = &toks[ti];
+            if tok.kind != TokenKind::Ident {
+                continue;
+            }
+            let text = file.token_text(tok);
+            if !matches!(text, "print" | "debugPrint" | "NSLog" | "dump") {
+                continue;
+            }
+            let prev_is_dot = pos > 0 && file.token_text(&toks[sig[pos - 1]]) == ".";
+            let prev_is_func = pos > 0 && file.token_text(&toks[sig[pos - 1]]) == "func";
+            let next_is_paren = pos + 1 < sig.len() && file.token_text(&toks[sig[pos + 1]]) == "(";
+            if !prev_is_dot
+                && !prev_is_func
+                && next_is_paren
+                && !file
+                    .suppressions
+                    .is_suppressed(tok.line, "logs/raw-print", Category::Logs)
+            {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    tok.line,
+                    tok.col,
+                    "logs/raw-print".to_string(),
+                    Category::Logs,
+                    sev_raw_print,
+                    format!(
+                        "avoid raw `{}(...)` in production code — use a structured logger",
+                        text
+                    ),
+                ));
+            }
+        }
+    }
+
+    let check_empty = cfg.forbid_empty_log && sev_empty != Severity::Off;
+    let check_lang = cfg.log_language.is_some() && sev_lang != Severity::Off;
+    let check_sensitive = cfg.require_privacy_for_sensitive
+        && sev_sensitive != Severity::Off
+        && !cfg.sensitive_identifiers.is_empty();
+
+    if !check_empty && !check_lang && !check_sensitive {
+        return;
+    }
+
+    let line_count = file.line_count();
+    let mut logger_lines = Vec::with_capacity(line_count);
+    let mut any_logger = false;
+    let mut idx = 0;
+    while idx < line_count {
+        let hit = line_matches_logger(file.code_line(idx), &cfg.logger_patterns);
+        if hit {
+            any_logger = true;
+        }
+        logger_lines.push(hit);
+        idx += 1;
+    }
+    if !any_logger {
+        return;
+    }
+
+    let sensitive_lower: Vec<String> = cfg
+        .sensitive_identifiers
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let strings = extract_top_level_strings(file);
+    for lit in strings {
+        let Some(call_line) = enclosing_logger_line(file, &lit, &logger_lines) else {
+            continue;
+        };
+
+        let is_suppressed = |rule: &str, extra_line: usize| {
+            file.suppressions.is_suppressed(call_line, rule, Category::Logs)
+                || file
+                    .suppressions
+                    .is_suppressed(lit.start_line, rule, Category::Logs)
+                || file
+                    .suppressions
+                    .is_suppressed(extra_line, rule, Category::Logs)
+        };
+
+        if check_empty
+            && lit.interps.is_empty()
+            && lit.static_text.is_empty()
+            && !is_suppressed("logs/empty-message", lit.start_line)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                lit.start_line,
+                lit.start_col,
+                "logs/empty-message".to_string(),
+                Category::Logs,
+                sev_empty,
+                "empty log message string literal".to_string(),
+            ));
+        }
+
+        if let Some(ref expected) = cfg.log_language {
+            if check_lang
+                && !lit.static_text.trim().is_empty()
+                && !matches_expected_language(&lit.static_text, expected, false)
+                && !is_suppressed("logs/non-english", lit.start_line)
+            {
+                let raw_slice = &file.content[lit.preview_start..lit.preview_end];
+                let preview: String = raw_slice
+                    .chars()
+                    .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                    .take(80)
+                    .collect();
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    lit.start_line,
+                    lit.start_col,
+                    "logs/non-english".to_string(),
+                    Category::Logs,
+                    sev_lang,
+                    format!(
+                        "logger/diagnostic message must be in `{}`: \"{}\"",
+                        expected,
+                        preview.trim()
+                    ),
+                ));
+            }
+        }
+
+        if check_sensitive && !lit.interps.is_empty() {
+            let outer_private = call_line_has_outer_private(file, call_line);
+            if !outer_private {
+                let mut emitted = false;
+                for &(interp_start, interp_end) in &lit.interps {
+                    if emitted {
+                        break;
+                    }
+                    let interp_toks = &file.tokens[interp_start..interp_end];
+                    if tokens_contain_dot_private(file, interp_toks) {
+                        continue;
+                    }
+                    for tok in interp_toks {
+                        if tok.kind != TokenKind::Ident {
+                            continue;
+                        }
+                        let ident_lower =
+                            file.token_text(tok).trim_matches('`').to_ascii_lowercase();
+                        if let Some(hit) = sensitive_lower.iter().find(|s| {
+                            ident_lower == s.as_str() || ident_lower.contains(s.as_str())
+                        }) {
+                            if !is_suppressed("logs/sensitive-interpolation", tok.line) {
+                                diags.push(Diagnostic::new(
+                                    file.path.clone(),
+                                    tok.line,
+                                    tok.col,
+                                    "logs/sensitive-interpolation".to_string(),
+                                    Category::Logs,
+                                    sev_sensitive,
+                                    format!(
+                                        "potentially sensitive value (`{}`) interpolated in log without `privacy: .private`",
+                                        hit
+                                    ),
+                                ));
+                                emitted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

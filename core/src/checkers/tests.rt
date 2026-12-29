@@ -1,0 +1,343 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Test quality checker (6 rules, zero-regex implementation).
+
+#![dialect(Rust)]
+
+use crate::checkers::swift::is_force_unwrap;
+use crate::config::Config;
+use crate::diagnostic::{Category, Diagnostic, Severity};
+use crate::glob::file_matches_dir_or_glob;
+use crate::lexer::{SwiftFile, TokenKind};
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_call_named(line: &str, name: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(name) {
+        let pos = from + rel;
+        let left_ok = pos == 0 || !is_word_byte(line.as_bytes()[pos - 1]);
+        if left_ok && line[pos + name.len()..].trim_start().starts_with('(') {
+            return true;
+        }
+        from = pos + name.len();
+    }
+    false
+}
+
+fn has_sleep(line: &str) -> bool {
+    has_call_named(line, "Thread.sleep")
+        || has_call_named(line, "Task.sleep")
+        || has_call_named(line, "sleep")
+        || has_call_named(line, "usleep")
+}
+
+fn has_disabled(line: &str) -> bool {
+    if has_call_named(line, "XCTSkip") {
+        return true;
+    }
+    if let Some(pos) = line.find("@Test") {
+        let after = &line[pos + "@Test".len()..];
+        if let Some(open) = after.trim_start().strip_prefix('(') {
+            if let Some(close) = open.find(')') {
+                if open[..close].contains(".disabled") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_assertion(body: &str, custom_patterns: &[String]) -> bool {
+    if body.contains("#expect")
+        || body.contains("#require")
+        || body.contains("XCTAssert")
+        || body.contains("XCTFail")
+        || body.contains("XCTUnwrap")
+    {
+        return true;
+    }
+    for prefix in &["assert", "verify", "check", "expect"] {
+        let mut from = 0;
+        while let Some(rel) = body[from..].find(prefix) {
+            let pos = from + rel;
+            let left_ok = pos == 0 || !is_word_byte(body.as_bytes()[pos - 1]);
+            if left_ok {
+                let after = &body[pos + prefix.len()..];
+                if after.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
+                    let mut i = 0;
+                    while i < after.len() && is_word_byte(after.as_bytes()[i]) {
+                        i += 1;
+                    }
+                    if after[i..].trim_start().starts_with('(') {
+                        return true;
+                    }
+                }
+            }
+            from = pos + prefix.len();
+        }
+    }
+    for pat in custom_patterns {
+        if !pat.is_empty() && body.contains(pat.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_func_name(line: &str) -> Option<String> {
+    let mut s = line.trim_start();
+    while s.starts_with('@') {
+        let mut i = 1;
+        let b = s.as_bytes();
+        while i < b.len() && is_word_byte(b[i]) {
+            i += 1;
+        }
+        s = &s[i..];
+        if s.starts_with('(') {
+            if let Some(close) = s.find(')') {
+                s = &s[close + 1..];
+            } else {
+                return None;
+            }
+        }
+        s = s.trim_start();
+    }
+    let after = s.strip_prefix("func ")?.trim_start();
+    let mut i = 0;
+    let b = after.as_bytes();
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    if i > 0 && after[i..].trim_start().starts_with('(') {
+        Some(after[..i].to_string())
+    } else {
+        None
+    }
+}
+
+pub fn check_file(config: &Config, file: &SwiftFile, diags: &mut Vec<Diagnostic>) {
+    if !config.is_category_enabled(Category::Tests) {
+        return;
+    }
+    let test_paths = config.effective_tests_paths();
+    if test_paths.is_empty() || !file_matches_dir_or_glob(&file.rel_path, test_paths) {
+        return;
+    }
+
+    let sev_empty = config.severity_for("tests/empty-test", Category::Tests);
+    let sev_missing_assert = config.severity_for("tests/missing-assertion", Category::Tests);
+    let sev_sleep = config.severity_for("tests/sleep-in-test", Category::Tests);
+    let sev_disabled = config.severity_for("tests/disabled-test", Category::Tests);
+    let sev_print = config.severity_for("tests/print-in-test", Category::Tests);
+    let sev_unwrap = config.severity_for("tests/force-unwrap", Category::Tests);
+
+    // Token checks
+    if sev_print != Severity::Off || sev_unwrap != Severity::Off {
+        let toks = &file.tokens;
+        let sig = &file.sig_tokens;
+        let src = &file.content;
+
+        for (pos, &ti) in sig.iter().enumerate() {
+            let tok = &toks[ti];
+            if sev_print != Severity::Off && tok.kind == TokenKind::Ident {
+                let text = tok.text(src);
+                if matches!(text, "print" | "debugPrint") {
+                    let prev_is_dot = pos > 0 && toks[sig[pos - 1]].text(src) == ".";
+                    let next_is_paren = pos + 1 < sig.len() && toks[sig[pos + 1]].text(src) == "(";
+                    if !prev_is_dot
+                        && next_is_paren
+                        && !file
+                            .suppressions
+                            .is_suppressed(tok.line, "tests/print-in-test", Category::Tests)
+                    {
+                        diags.push(Diagnostic::new(
+                            file.path.clone(),
+                            tok.line,
+                            tok.col,
+                            "tests/print-in-test".to_string(),
+                            Category::Tests,
+                            sev_print,
+                            format!("avoid `{}(...)` in test code", text),
+                        ));
+                    }
+                }
+            }
+
+            if sev_unwrap != Severity::Off
+                && is_force_unwrap(src, toks, sig, pos)
+                && !file
+                    .suppressions
+                    .is_suppressed(tok.line, "tests/force-unwrap", Category::Tests)
+            {
+                diags.push(Diagnostic::new(
+                    file.path.clone(),
+                    tok.line,
+                    tok.col,
+                    "tests/force-unwrap".to_string(),
+                    Category::Tests,
+                    sev_unwrap,
+                    "avoid force-unwrap `!` in tests — prefer `try #require(...)` / `XCTUnwrap`"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    let check_bodies = sev_empty != Severity::Off || sev_missing_assert != Severity::Off;
+    let check_line_rules = sev_sleep != Severity::Off || sev_disabled != Severity::Off;
+    if !check_bodies && !check_line_rules {
+        return;
+    }
+
+    let mut brace_depth = 0usize;
+    let mut saw_test_attr = false;
+    let mut pending_test: Option<(String, usize)> = None;
+    let mut active: Option<(String, usize, usize, String)> = None;
+    let line_count = file.line_count();
+    let mut idx = 0;
+
+    while idx < line_count {
+        let code_line = file.code_line(idx);
+        let line_no = idx + 1;
+
+        if sev_sleep != Severity::Off
+            && code_line.contains("sleep")
+            && has_sleep(code_line)
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "tests/sleep-in-test", Category::Tests)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                line_no,
+                1,
+                "tests/sleep-in-test".to_string(),
+                Category::Tests,
+                sev_sleep,
+                "avoid sleep in tests — use deterministic waits or expectations".to_string(),
+            ));
+        }
+
+        if sev_disabled != Severity::Off
+            && (code_line.contains(".disabled") || code_line.contains("XCTSkip"))
+            && has_disabled(code_line)
+            && !file
+                .suppressions
+                .is_suppressed(line_no, "tests/disabled-test", Category::Tests)
+        {
+            diags.push(Diagnostic::new(
+                file.path.clone(),
+                line_no,
+                1,
+                "tests/disabled-test".to_string(),
+                Category::Tests,
+                sev_disabled,
+                "disabled or skipped test".to_string(),
+            ));
+        }
+
+        if !check_bodies {
+            idx += 1;
+            continue;
+        }
+
+        if code_line.trim_start().starts_with("@Test") {
+            saw_test_attr = true;
+        }
+        if code_line.contains("func ") {
+            if let Some(name) = parse_func_name(code_line) {
+                if name.starts_with("test") || saw_test_attr {
+                    pending_test = Some((name, line_no));
+                }
+                saw_test_attr = false;
+            }
+        }
+
+        if let Some((_, _, _, ref mut body)) = active {
+            body.push_str(code_line);
+            body.push('\n');
+        }
+
+        if code_line.contains('{') || code_line.contains('}') {
+            let mut in_str = false;
+            let mut escaped = false;
+            for ch in code_line.chars() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = true;
+                    continue;
+                }
+                if ch == '{' {
+                    brace_depth += 1;
+                    if active.is_none() {
+                        if let Some((name, start_line)) = pending_test.take() {
+                            active = Some((name, start_line, brace_depth, String::new()));
+                        }
+                    }
+                } else if ch == '}' {
+                    if let Some((ref name, start_line, depth, ref body)) = active {
+                        if depth == brace_depth {
+                            let inner = body.trim().trim_end_matches('}').trim();
+                            let has_content = inner.lines().any(|l| !l.trim().is_empty());
+
+                            if !has_content {
+                                if sev_empty != Severity::Off
+                                    && !file.suppressions.is_suppressed(
+                                        start_line,
+                                        "tests/empty-test",
+                                        Category::Tests,
+                                    )
+                                {
+                                    diags.push(Diagnostic::new(
+                                        file.path.clone(),
+                                        start_line,
+                                        1,
+                                        "tests/empty-test".to_string(),
+                                        Category::Tests,
+                                        sev_empty,
+                                        format!("test `{}` has an empty body", name),
+                                    ));
+                                }
+                            } else if sev_missing_assert != Severity::Off
+                                && !has_assertion(body, &config.tests.assertion_patterns)
+                                && !file.suppressions.is_suppressed(
+                                    start_line,
+                                    "tests/missing-assertion",
+                                    Category::Tests,
+                                )
+                            {
+                                diags.push(Diagnostic::new(
+                                    file.path.clone(),
+                                    start_line,
+                                    1,
+                                    "tests/missing-assertion".to_string(),
+                                    Category::Tests,
+                                    sev_missing_assert,
+                                    format!("test `{}` has no recognizable assertion", name),
+                                ));
+                            }
+                            active = None;
+                        }
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+            }
+        }
+
+        idx += 1;
+    }
+}

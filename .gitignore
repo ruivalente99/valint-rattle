@@ -1,3 +1,4 @@
-/target
+bazel-*
+user.bazelrc
+build/
 .DS_Store
-*.swp

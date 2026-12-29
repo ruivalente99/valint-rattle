@@ -1,0 +1,138 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Inline suppression markers parsed from Swift comments.
+
+#![dialect(Rust)]
+
+use crate::diagnostic::Category;
+use crate::lexer::{Token, TokenKind};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForbiddenMarker {
+    pub line: usize,
+    pub col: usize,
+    pub marker: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Suppressions {
+    file_disabled: HashSet<String>,
+    line_disabled: HashMap<usize, HashSet<String>>,
+    alias_lines: HashMap<usize, Vec<String>>,
+    pub forbidden_markers: Vec<ForbiddenMarker>,
+}
+
+impl Suppressions {
+    pub fn is_empty(&self) -> bool {
+        self.file_disabled.is_empty()
+            && self.line_disabled.is_empty()
+            && self.alias_lines.is_empty()
+    }
+
+    pub fn is_suppressed(&self, line: usize, rule_id: &str, category: Category) -> bool
+        ensures { self.is_empty() → result ≡ false }
+    {
+        if self.is_empty() {
+            return false;
+        }
+        let cat = category.as_str();
+        if !self.file_disabled.is_empty() && self.matches_set(&self.file_disabled, rule_id, cat) {
+            return true;
+        }
+        if let Some(set) = self.line_disabled.get(&line) {
+            if self.matches_set(set, rule_id, cat) {
+                return true;
+            }
+        }
+        if let Some(aliases) = self.alias_lines.get(&line) {
+            for alias_lower in aliases {
+                if alias_lower.starts_with(cat) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn matches_set(&self, set: &HashSet<String>, rule_id: &str, cat: &str) -> bool {
+        set.contains("all") || set.contains(rule_id) || set.contains(cat)
+    }
+
+    fn parse_targets(raw: &str) -> Vec<String> {
+        let body = raw.split('—').next().unwrap_or(raw);
+        let body = body.split("--").next().unwrap_or(body);
+        body.split(|c: char| c == ',' || c.is_whitespace())
+            .map(|s| s.trim().trim_end_matches(':').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn from_tokens(
+        src: &str,
+        tokens: &[Token],
+        ignore_aliases: &[String],
+        forbidden_ignores: &[String],
+    ) -> Self {
+        let mut sup = Suppressions::default();
+
+        for tok in tokens {
+            if !matches!(tok.kind, TokenKind::LineComment | TokenKind::BlockComment) {
+                continue;
+            }
+            let text = tok.text(src);
+            let line = tok.line;
+            let col = tok.col;
+
+            for marker in forbidden_ignores {
+                if !marker.is_empty() && text.contains(marker.as_str()) {
+                    sup.forbidden_markers.push(ForbiddenMarker {
+                        line,
+                        col,
+                        marker: marker.clone(),
+                    });
+                }
+            }
+
+            if let Some(idx) = text.find("valint-disable-next-line") {
+                let after = text[idx + "valint-disable-next-line".len()..].trim_start_matches(':');
+                let targets = Self::parse_targets(after);
+                let entry = sup.line_disabled.entry(line + 1).or_default();
+                if targets.is_empty() {
+                    entry.insert("all".to_string());
+                } else {
+                    entry.extend(targets);
+                }
+            } else if let Some(idx) = text.find("valint-ignore") {
+                let after = text[idx + "valint-ignore".len()..].trim_start_matches(':');
+                let targets = Self::parse_targets(after);
+                let entry = sup.line_disabled.entry(line).or_default();
+                if targets.is_empty() {
+                    entry.insert("all".to_string());
+                } else {
+                    entry.extend(targets);
+                }
+            } else if let Some(idx) = text.find("valint-disable") {
+                let after = text[idx + "valint-disable".len()..].trim_start_matches(':');
+                let targets = Self::parse_targets(after);
+                if targets.is_empty() {
+                    sup.file_disabled.insert("all".to_string());
+                } else {
+                    sup.file_disabled.extend(targets);
+                }
+            }
+
+            for alias in ignore_aliases {
+                if !alias.is_empty() && text.contains(alias.as_str()) {
+                    sup.alias_lines
+                        .entry(line)
+                        .or_default()
+                        .push(alias.to_ascii_lowercase());
+                }
+            }
+        }
+
+        sup
+    }
+}

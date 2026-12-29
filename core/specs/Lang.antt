@@ -1,0 +1,13 @@
+-- Copyright 2026 Rui Valente
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use Bool, List, [], cond, false, ltb, true, ℕ, ◌∷◌
+
+-- Returns `true` when byte `b` lies in ASCII range `[0, 128)`.
+abbrev pub is_ascii_byte : ℕ → Bool
+is_ascii_byte b = ltb b 128
+
+-- Returns `true` when every byte in the list is ASCII.
+abbrev pub all_ascii : List ℕ → Bool
+all_ascii [] = true
+all_ascii (b ∷ rest) = cond (is_ascii_byte b) (all_ascii rest) false

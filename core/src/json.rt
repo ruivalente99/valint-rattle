@@ -1,0 +1,521 @@
+// Copyright 2026 Rui Valente
+// SPDX-License-Identifier: MIT
+
+//! Zero-dependency JSON parser, pretty printer, and exact Xcode `.xcstrings`
+//! serializer (`" : "` key/value separator, 2-space indent, sorted keys,
+//! trailing newline).
+
+#![dialect(Rust)]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+        match self {
+            JsonValue::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, JsonValue)>> {
+        match self {
+            JsonValue::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(entries) => {
+                for (k, v) in entries {
+                    if k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut JsonValue> {
+        match self {
+            JsonValue::Object(entries) => {
+                for (k, v) in entries {
+                    if k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, JsonValue::Null)
+    }
+
+    /// Recursively sorts all object entries by key (preserving array element order).
+    pub fn sorted(&self) -> JsonValue {
+        match self {
+            JsonValue::Object(entries) => {
+                let mut out: Vec<(String, JsonValue)> = entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.sorted()))
+                    .collect();
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                JsonValue::Object(out)
+            }
+            JsonValue::Array(arr) => JsonValue::Array(arr.iter().map(|v| v.sorted()).collect()),
+            other => other.clone(),
+        }
+    }
+}
+
+/// Helper to insert or overwrite a key in an object entry list.
+pub fn object_set(entries: &mut Vec<(String, JsonValue)>, key: String, val: JsonValue) {
+    for (k, v) in entries.iter_mut() {
+        if *k == key {
+            *v = val;
+            return;
+        }
+    }
+    entries.push((key, val));
+}
+
+/// Helper to remove a key from an object entry list, returning whether it existed.
+pub fn object_remove(entries: &mut Vec<(String, JsonValue)>, key: &str) -> bool {
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries.remove(i);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Helper to fetch a value by key from an object entry list.
+pub fn object_get<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    for (k, v) in entries {
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonError {
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
+        }
+    }
+
+    fn err(&self, msg: &str) -> JsonError {
+        JsonError {
+            line: self.line,
+            col: self.col,
+            message: msg.to_string(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.pos < self.bytes.len() {
+            Some(self.bytes[self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        if self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'\n' {
+                self.line += 1;
+                self.col = 1;
+            } else {
+                self.col += 1;
+            }
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, JsonError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => Ok(JsonValue::String(self.parse_string()?)),
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b't') => self.expect_literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.expect_literal(b"false", JsonValue::Bool(false)),
+            Some(b'n') => self.expect_literal(b"null", JsonValue::Null),
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
+            Some(b) => Err(self.err(&format!("unexpected character `{}`", b as char))),
+            None => Err(self.err("unexpected end of JSON input")),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, JsonError> {
+        for &expected in lit {
+            match self.bump() {
+                Some(got) if got == expected => {}
+                _ => return Err(self.err("invalid JSON literal")),
+            }
+        }
+        Ok(val)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, JsonError> {
+        let mut val: u32 = 0;
+        let mut k = 0;
+        while k < 4 {
+            let b = self.bump().ok_or_else(|| self.err("unterminated unicode escape"))?;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return Err(self.err("invalid hex digit in unicode escape")),
+            };
+            val = (val << 4) | digit;
+            k += 1;
+        }
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsonError> {
+        match self.bump() {
+            Some(b'"') => {}
+            _ => return Err(self.err("expected opening quote")),
+        }
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.bump();
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.bump();
+                match self.bump() {
+                    Some(b'"') => out.push('"'),
+                    Some(b'\\') => out.push('\\'),
+                    Some(b'/') => out.push('/'),
+                    Some(b'b') => out.push('\u{0008}'),
+                    Some(b'f') => out.push('\u{000C}'),
+                    Some(b'n') => out.push('\n'),
+                    Some(b'r') => out.push('\r'),
+                    Some(b't') => out.push('\t'),
+                    Some(b'u') => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
+                                return Err(self.err("expected low surrogate pair"));
+                            }
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(self.err("invalid low surrogate"));
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            let ch = char::from_u32(combined)
+                                .ok_or_else(|| self.err("invalid unicode scalar value"))?;
+                            out.push(ch);
+                        } else {
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| self.err("invalid unicode escape"))?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(self.err("invalid escape sequence")),
+                }
+            } else if b < 0x20 {
+                return Err(self.err("unescaped control character in string"));
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.bump();
+            } else {
+                let ch = self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.err("invalid UTF-8 in JSON string"))?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+                self.col += 1;
+            }
+        }
+        Err(self.err("unterminated string"))
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.bump();
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.bump();
+            }
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.bump();
+                }
+            }
+            _ => return Err(self.err("invalid JSON number")),
+        }
+        if self.peek() == Some(b'.') {
+            self.bump();
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("expected digit after decimal point"));
+            }
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.bump();
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.bump();
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.bump();
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("expected digit in exponent"));
+            }
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.bump();
+            }
+        }
+        Ok(JsonValue::Number(self.src[start..self.pos].to_string()))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, JsonError> {
+        self.bump(); // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.bump();
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.bump();
+                }
+                Some(b']') => {
+                    self.bump();
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(self.err("expected `,` or `]` in array")),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, JsonError> {
+        self.bump(); // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.bump();
+            return Ok(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected string key in object"));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump() != Some(b':') {
+                return Err(self.err("expected `:` after object key"));
+            }
+            let val = self.parse_value()?;
+            object_set(&mut entries, key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.bump();
+                }
+                Some(b'}') => {
+                    self.bump();
+                    return Ok(JsonValue::Object(entries));
+                }
+                _ => return Err(self.err("expected `,` or `}` in object")),
+            }
+        }
+    }
+}
+
+/// Parses a JSON document into a `JsonValue`.
+pub fn parse_json(src: &str) -> Result<JsonValue, JsonError> {
+    let mut parser = Parser::new(src);
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos < parser.bytes.len() {
+        return Err(parser.err("trailing characters after JSON value"));
+    }
+    Ok(value)
+}
+
+/// Escapes a string as a JSON string literal (including surrounding quotes).
+pub fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_indent(out: &mut String, depth: usize) {
+    let mut i = 0;
+    while i < depth {
+        out.push_str("  ");
+        i += 1;
+    }
+}
+
+fn write_json(out: &mut String, val: &JsonValue, depth: usize, kv_sep: &str) {
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(n) => out.push_str(n),
+        JsonValue::String(s) => out.push_str(&escape_json_string(s)),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            let mut i = 0;
+            while i < items.len() {
+                out.push('\n');
+                write_indent(out, depth + 1);
+                write_json(out, &items[i], depth + 1, kv_sep);
+                if i + 1 < items.len() {
+                    out.push(',');
+                }
+                i += 1;
+            }
+            out.push('\n');
+            write_indent(out, depth);
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            if entries.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push('{');
+            let mut i = 0;
+            while i < entries.len() {
+                out.push('\n');
+                write_indent(out, depth + 1);
+                out.push_str(&escape_json_string(&entries[i].0));
+                out.push_str(kv_sep);
+                write_json(out, &entries[i].1, depth + 1, kv_sep);
+                if i + 1 < entries.len() {
+                    out.push(',');
+                }
+                i += 1;
+            }
+            out.push('\n');
+            write_indent(out, depth);
+            out.push('}');
+        }
+    }
+}
+
+/// Formats JSON with 2-space indentation and standard `": "` separator.
+pub fn format_pretty_json(val: &JsonValue) -> String {
+    let mut out = String::new();
+    write_json(&mut out, val, 0, ": ");
+    out.push('\n');
+    out
+}
+
+/// Formats JSON matching Xcode's exact `.xcstrings` serializer:
+/// `" : "` key/value separator, 2-space indentation, sorted keys, trailing newline.
+pub fn format_xcode_json(val: &JsonValue) -> String {
+    let sorted = val.sorted();
+    let mut out = String::new();
+    write_json(&mut out, &sorted, 0, " : ");
+    out.push('\n');
+    out
+}
