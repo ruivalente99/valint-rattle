@@ -228,7 +228,7 @@ impl ValintEngine {
         let run_a11y = opts.includes(Category::A11y);
         let catalog_keys = if run_strings || run_a11y {
             let loaded = self.load_catalogs();
-            CatalogState::from_catalogs(&self.config, &loaded, false).catalog_keys
+            CatalogState::from_catalogs(&self.config, &loaded, false).catalog_keys.clone()
         } else {
             HashSet::new()
         };
