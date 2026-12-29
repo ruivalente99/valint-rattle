@@ -4,39 +4,74 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
-    name: Build & Verify (x86-64 Linux)
+    name: Build & Verify (x86-64 Linux, swl-rattle)
     runs-on: ubuntu-latest
-    # Note: bootstrapping anthropics/rattle from source requires AVX2,
-    # 32 GiB RAM, and ~4–6 hours unless a cached build/rattle is provided.
+    container:
+      image: ghcr.io/silent-wolf-labs/swl-rattle:v0.1.2
     steps:
       - name: Checkout valint-rattle
         uses: actions/checkout@v4
+
+      - name: Fetch recorded stdlib proof results
+        run: |
+          mkdir -p /opt/rattle/rattle/build
+          if curl -fsSL --retry 3 -o /tmp/proof-results.tar.gz \
+            https://github.com/Silent-Wolf-Labs/swl-rattle/releases/download/v0.1.2/swl-rattle-proof-results-v0.1.2.tar.gz; then
+            tar -xzf /tmp/proof-results.tar.gz -C /opt/rattle/rattle/build
+            rm -f /tmp/proof-results.tar.gz
+            echo "CHECKED_FLAG=--define checked=take" >> "$GITHUB_ENV"
+          else
+            echo "Proof results unavailable; proving stdlib from scratch"
+            echo "CHECKED_FLAG=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build valint_core and valint CLI
+        run: |
+          bazel build ${CHECKED_FLAG} //core:valint_core //cli:valint
+
+      - name: Run smoke tests
+        run: |
+          BIN="$PWD/bazel-bin/cli/valint"
+          "$BIN" --version
+          "$BIN" --help | grep -q "USAGE:"
+          "$BIN" rules --format json | grep -q '"id": "swift/force-try"'
+
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          mkdir -p "$TMP/Sources" "$TMP/Tests"
+          printf 'let x = try! run()\nlet y = 42\nlet s = "Live"\n' > "$TMP/Sources/App.swift"
+          printf '{"sourceLanguage":"en","strings":{"Live":{"comment":"auto","extractionState":"stale","localizations":{"en":{"stringUnit":{"state":"translated","value":"Live"}}}}},"version":"1.0"}\n' > "$TMP/Localizable.xcstrings"
+
+          "$BIN" init --root "$TMP"
+          "$BIN" doctor --root "$TMP"
+
+          set +e
+          "$BIN" check --root "$TMP" --no-color
+          RC=$?
+          set -e
+          test "$RC" -eq 1
+
+          "$BIN" check --root "$TMP" --format xcode | grep -q "swift/force-try"
+          "$BIN" fix --root "$TMP"
+          grep -q '"sourceLanguage" : "en"' "$TMP/Localizable.xcstrings"
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist/pkg
+          cp bazel-bin/cli/valint dist/pkg/valint
+          cp LICENSE README.md dist/pkg/
+          chmod +x dist/pkg/valint
+          tar -C dist/pkg -czf dist/valint-linux-x86_64.tar.gz valint LICENSE README.md
+          (cd dist && sha256sum valint-linux-x86_64.tar.gz > SHA256SUMS.txt)
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
-          path: valint-rattle
-
-      - name: Checkout anthropics/rattle
-        uses: actions/checkout@v4
-        with:
-          repository: anthropics/rattle
-          path: rattle
-
-      - name: Bootstrap Rattle toolchain
-        working-directory: rattle/rattle
-        run: |
-          (cd ../antt && rustup target add x86_64-unknown-linux-musl)
-          ./bootstrap.sh
-
-      - name: Install Bazelisk as bazel
-        run: |
-          curl -fsSL https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64 -o /usr/local/bin/bazel
-          chmod +x /usr/local/bin/bazel
-
-      - name: Check core contracts & build binary
-        working-directory: valint-rattle
-        run: |
-          bazel build //core:valint_core //cli:valint
-          bazel run //cli:valint -- rules --format json > /dev/null
-          bazel run //cli:valint -- --version
+          name: valint-linux-x86_64
+          path: |
+            dist/valint-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt

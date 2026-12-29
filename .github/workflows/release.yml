@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish"
+        required: true
+        default: "v0.3.0-rattle"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release (x86-64 Linux, swl-rattle)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/silent-wolf-labs/swl-rattle:v0.1.2
+    steps:
+      - name: Checkout valint-rattle
+        uses: actions/checkout@v4
+
+      - name: Fetch recorded stdlib proof results
+        run: |
+          mkdir -p /opt/rattle/rattle/build
+          if curl -fsSL --retry 3 -o /tmp/proof-results.tar.gz \
+            https://github.com/Silent-Wolf-Labs/swl-rattle/releases/download/v0.1.2/swl-rattle-proof-results-v0.1.2.tar.gz; then
+            tar -xzf /tmp/proof-results.tar.gz -C /opt/rattle/rattle/build
+            rm -f /tmp/proof-results.tar.gz
+            echo "CHECKED_FLAG=--define checked=take" >> "$GITHUB_ENV"
+          else
+            echo "CHECKED_FLAG=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build valint_core and valint CLI
+        run: |
+          bazel build ${CHECKED_FLAG} //core:valint_core //cli:valint
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist/pkg
+          cp bazel-bin/cli/valint dist/pkg/valint
+          cp LICENSE README.md dist/pkg/
+          chmod +x dist/pkg/valint
+          tar -C dist/pkg -czf dist/valint-linux-x86_64.tar.gz valint LICENSE README.md
+          (cd dist && sha256sum valint-linux-x86_64.tar.gz > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/valint-linux-x86_64.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/valint-linux-x86_64.tar.gz \
+              dist/SHA256SUMS.txt \
+              --title "valint-rattle $TAG" \
+              --generate-notes
+          fi

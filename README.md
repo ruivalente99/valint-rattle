@@ -44,29 +44,28 @@ Because Rattle has no external package registry, no procedural macros, and no `s
 ## Requirements & Building with Rattle
 
 > [!IMPORTANT]
-> Upstream [`anthropics/rattle`](https://github.com/anthropics/rattle) currently supports **x86-64 Linux only** (AVX2, 16–32 GiB RAM, Bazelisk as `bazel`). There are no prebuilt releases; the Rattle compiler must be bootstrapped from source inside `../rattle/rattle`.
+> Upstream [`anthropics/rattle`](https://github.com/anthropics/rattle) currently supports **x86-64 Linux only** (AVX2, 16–32 GiB RAM, Bazelisk as `bazel`). This repository uses the unofficial prebuilt toolchain container [`ghcr.io/silent-wolf-labs/swl-rattle:v0.1.2`](https://github.com/Silent-Wolf-Labs/swl-rattle) (`/opt/rattle/rattle`) configured in `MODULE.bazel`.
 
-1. Check out and bootstrap Rattle alongside this repository (`../rattle`):
-   ```sh
-   git clone https://github.com/anthropics/rattle.git ../rattle
-   cd ../rattle/rattle
-   (cd ../antt && rustup target add x86_64-unknown-linux-musl)
-   ./bootstrap.sh
-   ```
+### Local Podman Pod
 
-2. Point Bazel at your local Rattle checkout (`MODULE.bazel` defaults to `../rattle/rattle`).
+```sh
+./scripts/pod.sh
+podman exec -it valint-rattle-dev bash
+```
 
-3. Check contracts & proofs incrementally:
+### Build & Run (inside the container or on x86-64 Linux)
+
+1. Check contracts & proofs incrementally:
    ```sh
    bazel run //core:valint_core.dev
    ```
 
-4. Build and verify the full library and optimized binary:
+2. Build the full library and optimized binary:
    ```sh
    bazel build //core:valint_core //cli:valint
    ```
 
-5. Run the binary:
+3. Run the binary:
    ```sh
    bazel run //cli:valint -- rules --format json
    bazel run //cli:valint -- init --root /path/to/swift-project
