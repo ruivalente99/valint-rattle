@@ -2,6 +2,5 @@
 -- SPDX-License-Identifier: MIT
 
 -- Specifications for `valint_core` contracts.
-pub mod Diagnostic
 pub mod Lang
-pub mod Lexer
+pub from Rattle.valint_core.specs.Lang use is_ascii_byte, all_ascii

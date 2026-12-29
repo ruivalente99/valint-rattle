@@ -1,0 +1,15 @@
+-- Copyright 2026 Rui Valente
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, length, true, ◌-◌, ◌≡◌, ◌≤◌, take
+from Rattle.valint_core.crate.given use lang-all_ascii_bytes-given
+from Rattle.valint_core.specs.Lang use all_ascii
+
+abbrev pub lang-all_ascii_bytes {𝓁} : lang-all_ascii_bytes-given {𝓁, _}
+lang-all_ascii_bytes = record {
+  loop-i = λ st. (st.i ≤ length st.bytes.now) × (all_ascii (take st.i st.bytes.now) ≡ true);
+  loop-i-measure = λ st. length st.bytes - st.i;
+}

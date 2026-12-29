@@ -1,14 +1,105 @@
 -- Copyright 2026 Rui Valente
 -- SPDX-License-Identifier: MIT
 
--- Proof entry point for `valint_core`.
--- On x86-64 Linux with the Rattle toolchain built:
---   bazel run //core:valint_core.dev
---   bazel build //core:valint_core
--- Inspect any open goals printed by `.dev` and discharge them here or in
--- dedicated lemma modules under `core/proofs/`.
+-- Proofs for `valint_core`.
 
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub default_tactic = grind;
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, false, length, refl, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.valint_core.crate.needs use
+    lang-all_ascii_bytes-in_bounds-bytes-goal,
+    lang-all_ascii_bytes-loop-i-init-goal,
+    lang-all_ascii_bytes-loop-i-preserved-goal,
+    lang-all_ascii_bytes-loop-i-smaller-goal,
+    lang-all_ascii_bytes-overflow_add-i-goal,
+    lang-all_ascii_bytes-returns-goal,
+    lang-all_ascii_bytes-returns-then-not-is_ascii_byte-goal
+from Rattle.valint_core.specs.Lang use all_ascii, is_ascii_byte
+from native.List use get_elem?, take, take-length
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- Appending an ASCII byte preserves `all_ascii`.
+all_ascii_snoc : (xs : List ℕ) (x : ℕ)
+    → all_ascii xs ≡ true
+    → is_ascii_byte x ≡ true
+    → all_ascii (xs ++ [ x ]) ≡ true
+all_ascii_snoc [] x _ hx = cond_true_refl (is_ascii_byte x) hx
+  where
+    cond_true_refl : (b : Bool) → b ≡ true → cond b true false ≡ true
+    cond_true_refl true _ = refl
+    cond_true_refl false h = absurd cc
+all_ascii_snoc (h ∷ rest) x hxs hx =
+    step (is_ascii_byte h) refl hxs (λ hrest. all_ascii_snoc rest x hrest hx)
+  where
+    step : (b : Bool) → is_ascii_byte h ≡ b → cond b (all_ascii rest) false ≡ true
+        → (all_ascii rest ≡ true → all_ascii (rest ++ [ x ]) ≡ true)
+        → cond b (all_ascii (rest ++ [ x ])) false ≡ true
+    step true _ hrest ih = ih hrest
+    step false _ hfalse _ = absurd cc
+
+-- Any non-ASCII element makes `all_ascii` return `false`.
+all_ascii_false_at : (xs : List ℕ) (i : ℕ) (b : ℕ)
+    → get_elem? xs i ≡ Some b
+    → is_ascii_byte b ≡ false
+    → all_ascii xs ≡ false
+all_ascii_false_at [] _ _ h _ = absurd cc
+all_ascii_false_at (x ∷ rest) zero b hx hbad =
+    let eq : x ≡ b = cc in
+    step (is_ascii_byte x) (ap is_ascii_byte eq ∙ hbad)
+  where
+    step : (c : Bool) → c ≡ false → cond c (all_ascii rest) false ≡ false
+    step false _ = refl
+    step true h = absurd cc
+all_ascii_false_at (x ∷ rest) (suc i) b hx hbad =
+    step (is_ascii_byte x) refl (all_ascii_false_at rest i b hx hbad)
+  where
+    step : (c : Bool) → is_ascii_byte x ≡ c → all_ascii rest ≡ false
+        → cond c (all_ascii rest) false ≡ false
+    step true _ ih = ih
+    step false _ _ = refl
+
+pub lang-all_ascii_bytes-loop-i-init {𝓁} : lang-all_ascii_bytes-loop-i-init-goal {𝓁}
+lang-all_ascii_bytes-loop-i-init _ = (omega, refl)
+
+pub lang-all_ascii_bytes-in_bounds-bytes {𝓁} : lang-all_ascii_bytes-in_bounds-bytes-goal {𝓁}
+lang-all_ascii_bytes-in_bounds-bytes known =
+    omega only (known.len.ensures.value, known.loop-i-test.is)
+
+pub lang-all_ascii_bytes-returns-then-not-is_ascii_byte {𝓁} : lang-all_ascii_bytes-returns-then-not-is_ascii_byte-goal {𝓁}
+lang-all_ascii_bytes-returns-then-not-is_ascii_byte known =
+    sym (all_ascii_false_at
+      known.args.bytes.now
+      known.loop-i.i
+      known.element-bytes.value
+      known.element-bytes.is
+      (sym known.is_ascii_byte.ensures.value ∙ known.if-not-is_ascii_byte.is))
+
+pub lang-all_ascii_bytes-overflow_add-i {𝓁} : lang-all_ascii_bytes-overflow_add-i-goal {𝓁}
+lang-all_ascii_bytes-overflow_add-i known =
+    omega only (known.len.ensures.value, known.loop-i-test.is, known.ranges.bytes-length)
+
+pub lang-all_ascii_bytes-loop-i-preserved {𝓁} : lang-all_ascii_bytes-loop-i-preserved-goal {𝓁}
+lang-all_ascii_bytes-loop-i-preserved known =
+    let le_bound : known.i.result ≤ length known.args.bytes.now = omega only (known.len.ensures.value, known.loop-i-test.is, known.i.is) in
+    let next_eq = take_next known.args.bytes.now known.loop-i.i known.element-bytes.is in
+    let is_ascii = sym known.is_ascii_byte.ensures.value ∙ known.if-not-is_ascii_byte.is in
+    let snoc_ok = all_ascii_snoc (take known.loop-i.i known.args.bytes.now) known.element-bytes.value known.loop-i.invariant.1 is_ascii in
+    let eq_idx = ap (λ n. all_ascii (take n known.args.bytes.now)) known.i.is in
+    (le_bound, eq_idx ∙ ap all_ascii next_eq ∙ snoc_ok)
+
+pub lang-all_ascii_bytes-loop-i-smaller {𝓁} : lang-all_ascii_bytes-loop-i-smaller-goal {𝓁}
+lang-all_ascii_bytes-loop-i-smaller known =
+    omega only (known.len.ensures.value, known.loop-i-test.is, known.i.is)
+
+pub lang-all_ascii_bytes-returns {𝓁} : lang-all_ascii_bytes-returns-goal {𝓁}
+lang-all_ascii_bytes-returns known =
+    let eq_len : known.loop-i.i ≡ length known.args.bytes.now =
+      omega only (known.loop-i.invariant.0, known.len.ensures.value, known.loop-i-test.is) in
+    let take_all = ap (λ n. take n known.args.bytes.now) eq_len ∙ take-length known.args.bytes.now in
+    sym known.loop-i.invariant.1 ∙ ap all_ascii take_all

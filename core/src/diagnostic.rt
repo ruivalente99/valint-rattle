@@ -25,7 +25,14 @@ impl Severity {
     #[total]
     pub fn rank(self) -> u8
         ensures { result ≤ 3 }
-        ensures { result ≡ specs.Diagnostic.severity_rank self }
+        ensures {
+            result ≡ elim self [
+                types.Off ↦ 0
+                | types.Info ↦ 1
+                | types.Warning ↦ 2
+                | types.Error ↦ 3
+            ]
+        }
     {
         match self {
             Severity::Off => 0,
@@ -38,7 +45,14 @@ impl Severity {
     /// Returns `true` when this severity causes a check run to fail under `strict`.
     #[total]
     pub fn fails(self, strict: bool) -> bool
-        ensures { result ≡ specs.Diagnostic.severity_fails self strict }
+        ensures {
+            result ≡ elim self [
+                types.Off ↦ false
+                | types.Info ↦ false
+                | types.Warning ↦ strict
+                | types.Error ↦ true
+            ]
+        }
     {
         match self {
             Severity::Error => true,

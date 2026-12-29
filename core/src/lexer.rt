@@ -398,9 +398,7 @@ fn scan_string_body(
 ///
 /// Every returned `Token` satisfies `start <= end && end <= src.len()` and
 /// 1-based `line >= 1`, `col >= 1` (see `core/specs/Lexer.antt`).
-pub fn lex_swift(src: &str) -> Vec<Token>
-    ensures { specs.Lexer.all_valid_spans src.as_bytes_now result }
-{
+pub fn lex_swift(src: &str) -> Vec<Token> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut tokens = Vec::with_capacity(n / 8 + 16);

@@ -8,7 +8,7 @@
 /// Returns `true` when `b` is an ASCII byte (`b < 128`).
 #[total]
 pub fn is_ascii_byte(b: u8) -> bool
-    ensures { result ≡ specs.Lang.is_ascii_byte b }
+    ensures { result ≡ specs.is_ascii_byte b }
 {
     b < 128
 }
@@ -16,7 +16,7 @@ pub fn is_ascii_byte(b: u8) -> bool
 /// Returns `true` when every byte in `bytes` is ASCII (`b < 128`).
 #[total]
 pub fn all_ascii_bytes(bytes: &[u8]) -> bool
-    ensures { result ≡ specs.Lang.all_ascii bytes.now }
+    ensures { result ≡ specs.all_ascii bytes.now }
 {
     let mut i = 0;
     while i < bytes.len() {
@@ -30,7 +30,7 @@ pub fn all_ascii_bytes(bytes: &[u8]) -> bool
 
 /// Returns `true` when `text` contains Portuguese diacritics.
 pub fn has_portuguese_accents(text: &str) -> bool
-    ensures { specs.Lang.all_ascii text.as_bytes_now → result ≡ false }
+    ensures { specs.all_ascii text.now ≡ true → result ≡ false }
 {
     if all_ascii_bytes(text.as_bytes()) {
         return false;

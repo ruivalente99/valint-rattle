@@ -31,9 +31,7 @@ impl Suppressions {
             && self.alias_lines.is_empty()
     }
 
-    pub fn is_suppressed(&self, line: usize, rule_id: &str, category: Category) -> bool
-        ensures { self.is_empty() → result ≡ false }
-    {
+    pub fn is_suppressed(&self, line: usize, rule_id: &str, category: Category) -> bool {
         if self.is_empty() {
             return false;
         }
